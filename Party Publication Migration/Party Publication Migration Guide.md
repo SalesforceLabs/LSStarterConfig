@@ -7,7 +7,8 @@ This guide shows Salesforce admins how to move **PartyPublication** records  int
 | One **Publication** per paper, plus one **Publication Contributor** per PartyPublication record | Publication Venue or Contributor Affiliation records |
 | A record of every PartyPublication's result (Migrated / Failed + the reason), kept either in 5 fields on PartyPublication (**Path A**) or in a separate log object so PartyPublication is never touched (**Path B**) | Your own custom fields, notes, or attachments (see [Step 9](#step-9-optional-move-your-custom-fields-notes-and-attachments) for how to move them yourself) |
 | A status, error code and fix instructions on every record that couldn't be migrated | Deleted PartyPublication records: the script never deletes them |
-| Safe reruns: fix the data, run again, and only the unfinished records are processed | Matching against Publications you already created by hand |
+| Safe reruns: fix the data, run again, and only the unfinished records are processed | Matching of papers that have no identifier against Publications you already have (the pre-flight lists likely matches for review) |
+| Papers whose DOI is already on a Publication you have (created by hand or by an import) are **linked** to it instead of getting a second one. Its blank fields are filled in; nothing you entered is changed | Merging of your existing duplicate Publications: the [duplicate report](#6b-optional-duplicate-report) lists them, you merge them |
 
 ```
  PartyPublication (one row per author per paper)          Publication (one per paper)
@@ -29,10 +30,10 @@ This guide shows Salesforce admins how to move **PartyPublication** records  int
 | [0](#step-0-choose-your-path-a-or-b) | **Choose Path A or Path B** | 5 min |
 | [1](#step-1-create-the-custom-fields) | Create the tracking fields (Path A) or the log object (Path B), plus 1 field on Publication | 15 min |
 | [2](#step-2-check-the-running-users-permissions) | Check the running user's permissions, turn off your automation (Path A) | 10 min |
-| [3](#step-3-deploy-the-apex-classes) | Set the Path switch, deploy the 17 Apex classes, check the prerequisites | 15 min |
+| [3](#step-3-deploy-the-apex-classes) | Set the switches, deploy the 23 Apex classes, check the prerequisites | 15 min |
 | [4](#step-4-create-the-list-view-and-report) | List view and report for triage | 10 min |
 | [5](#step-5-read-this-before-running-what-the-script-changes) | Read what the script changes on your records | 5 min |
-| [6](#step-6-run-the-pre-flight-report-and-fix-the-data) | Pre-flight report, then fix the data | varies |
+| [6](#step-6-run-the-pre-flight-report-and-fix-the-data) | Pre-flight report (and, optionally, the duplicate report), then fix the data | varies |
 | [7](#step-7-run-the-migration) | Run the migration | minutes to hours |
 | [8](#step-8-review-results-fix-and-rerun) | Review results, fix, rerun | varies |
 | [9](#step-9-optional-move-your-custom-fields-notes-and-attachments) | (Optional) Move custom fields, notes and attachments | varies |
@@ -54,7 +55,8 @@ This guide shows Salesforce admins how to move **PartyPublication** records  int
 | **Publication Contributor** (target) | The record for one author of a paper. It is a master-detail child of Publication. **One per PartyPublication record**. |
 | **Paper key** | How the script decides that 3 PartyPublication records are the same paper: the same Publication Identifier (DOI, PMID …) or, when there is no identifier, the same Title + Publication Date + Published On. The script stores a fingerprint of this in `MigrationGroupKey__c`. Details: [How papers are matched](#how-papers-are-matched). |
 | **Migration fields** | Five custom fields **you** create on PartyPublication (Step 1a). The script writes its progress there. That is how it knows what it already migrated, so reruns don't create duplicates. |
-| **Pre-flight** | A read-only report that finds papers the script would split into two Publications. Run it before the migration. |
+| **Pre-flight** | A report that finds papers the script would split into two Publications, and papers that already exist as a Publication you have. It changes none of your data. Run it before the migration. |
+| **Linked** | A paper whose DOI is already on one of your Publications is linked to it: its records get Contributors on that Publication instead of a new one (3-0). |
 | **Compensation** | If the script creates a Publication but then can't link it back to its PartyPublication record, it deletes that Publication again, so nothing is orphaned. It only ever deletes records created in the same run. |
 
 Every PartyPublication record is in exactly one of these states:
@@ -114,7 +116,7 @@ Wherever a step below applies to only one path it is marked **Path A** or **Path
 | Publications is available | Setup → Object Manager → **Publication** and **Publication Contributor** exist |
 | The org is on API version **69.0** or later | Setup → Apex Classes → any class → Version settings |
 | Running user is a System Administrator (or equivalent) with **Author Apex** (needed for Execute Anonymous and to deploy) | Setup → Users → the user → Profile → System Permissions |
-| In a **sandbox**: email deliverability is **All email** | Setup → Email → Deliverability → Access level. Sandboxes default to *System email only*, which can stop the summary emails from arriving. The migration still works; you would read the results with the Step 8 queries instead, and the pre-flight CSV from **Files** (Step 4) |
+| In a **sandbox**: email deliverability is **All email** | Setup → Email → Deliverability → Access level. Sandboxes default to *System email only*, which can stop the summary emails from arriving. The migration still works; you would read the results with the Step 8 queries instead, and the pre-flight CSV from **Files** (Step 6) |
 | (**Optional**, if you would like to use CLI to deploy the Apex class) Salesforce CLI (`sf`) and the source folder `partypublication-migration/` on your machine, **or** VS Code with Salesforce Extensions | `sf --version` |
 
 ---
@@ -227,26 +229,47 @@ If a validation rule blocks the update, the script undoes what it created for th
 
 The source is in `force-app/main/default/classes/`: **23 Apex classes** (17 production, 6 test). Each has a `.cls-meta.xml` file next to it (API version 69.0).
 
-### 3-0. Set the switch (the only code edit you make)
+### 3-0. Set the switches (the only code edit you make)
 
-Open `force-app/main/default/classes/PubMigConfig.cls` and find this line:
+Open `force-app/main/default/classes/PubMigConfig.cls`. It has three switches:
 
 ```apex
 public static final Boolean USE_LOG_OBJECT = false;
+
+public static final Boolean MATCH_EXISTING_BY_DOI = true;
+public static final Boolean MATCH_EXISTING_BY_EXTERNAL_ID = false;
 ```
+
+**1. Where progress is kept: `USE_LOG_OBJECT`**
 
 | Your choice (Step 0) | Set it to |
 |---|---|
 | **Path A**: fields on PartyPublication | `false` (already the default; change nothing) |
 | **Path B**: log object | **`true`** |
 
-Save the file **before** you deploy, and don't change it afterwards (see Step 0: choose once). Both tracker classes (`PartyPublicationFieldTracker` and `PubMigLogTracker`) are always deployed. Only the one selected here is used, and the other one just sits there. If the value doesn't match what you created in Step 1, the prerequisite check (3c) names what's missing.
+Save the file **before** you deploy, and don't change this switch afterwards (see Step 0: choose once). Both tracker classes (`PartyPublicationFieldTracker` and `PubMigLogTracker`) are always deployed. Only the one selected here is used, and the other one just sits there. If the value doesn't match what you created in Step 1, the prerequisite check (3c) names what's missing.
+
+**2. Link to Publications you already have: `MATCH_EXISTING_BY_DOI`, `MATCH_EXISTING_BY_EXTERNAL_ID`**
+
+These decide whether a paper links to a Publication the migration didn't create (made by hand, by an import, or by any other tool) instead of creating a second one.
+
+| Switch | Default | When it's `true` |
+|---|---|---|
+| `MATCH_EXISTING_BY_DOI` | `true` | A paper whose identifier is a DOI links to the Publication with the same **Digital Object Identifier**. The DOI is compared without `https://doi.org/` or `doi:` and ignoring case |
+| `MATCH_EXISTING_BY_EXTERNAL_ID` | `false` | The same for identifiers that aren't DOIs (PMID, NCT number, internal numbers), matched on **External Identifier**. Off by default because numbers from different schemes can collide (a PMID and an internal number can be the same digits). Turn it on only if your External Identifiers are unique |
+
+What happens when a paper links (details in [How papers are matched](#how-papers-are-matched)):
+- No new Publication is created. Each record gets its Publication Contributor on the existing Publication.
+- **Blank** fields on that Publication are filled in from the paper's oldest record being migrated. Fields that already have a value are **never changed**.
+- If **two or more** Publications have the identifier, the paper's records fail with `AMBIGUOUS_EXISTING_PUBLICATION` and nothing is created. Merge the Publications, then rerun.
+
+With both set to `false`, the migration never links to a Publication it didn't create itself. Unlike `USE_LOG_OBJECT`, these two **may be changed between runs** (redeploy `PubMigConfig`). Papers with **no** identifier are never matched to an existing Publication automatically; the pre-flight report lists likely matches (`POSSIBLE_EXISTING`) for you to review.
 
 ### 3a. What you are deploying
 
 | Class | Purpose | Uses (must exist) |
 |---|---|---|
-| `PubMigConfig` | **The switch** (`USE_LOG_OBJECT`) and the tracker it selects | `PartyPublicationFieldTracker`, `PubMigLogTracker` |
+| `PubMigConfig` | **The switches** (`USE_LOG_OBJECT`, `MATCH_EXISTING_BY_DOI`, `MATCH_EXISTING_BY_EXTERNAL_ID`) and the tracker the first one selects | `PartyPublicationFieldTracker`, `PubMigLogTracker` |
 | `PubMigOutcome` | Result for one record (status, error code, message) | none |
 | `PubMigRules` | Matching rules: DOI detection, paper grouping, field mapping | none |
 | `PubMigInsertHook` | Empty extension point (interface). Production runs don't use it; tests use it to simulate failures | none |
@@ -265,12 +288,12 @@ Save the file **before** you deploy, and don't change it afterwards (see Step 0:
 | `PubMigDuplicateReport` | **Duplicate report (entry point; changes none of your data, only saves the CSV File)**: Publications that share a DOI, External Identifier, or Title + Date | `PubMigRules`, `PubMigExistingMatch`, `PubMigReportFile` |
 | `PartyPublicationMigrationBatchTest`, `PubMigPreflightBatchTest`, `PubMigRulesTest`, `PubMigExistingMatchTest`, `PubMigDuplicateReportTest`, `PubMigTestData` | Tests and test data | all of the above |
 
-> **Best: deploy all 17 in one deployment** (CLI, VS Code, Workbench, change set). A deployment compiles them together.
-> **No deployment tool? You can create them by hand** in a sandbox or developer org: see [3b-manual](#3b-manual-create-the-classes-by-hand-no-cli-no-vs-code). Order matters there, because `PubMigGuard` and `PartyPublicationMigrationBatch` reference each other. Saving one of them first fails with "Invalid type" unless you follow the stub trick in 3b-manual.
+> **Best: deploy all 23 in one deployment** (CLI, VS Code, Workbench, change set). A deployment compiles them together.
+> **No deployment tool? You can create them by hand** in a sandbox or developer org: see [3b-manual](#3b-manual-create-the-classes-by-hand-no-cli-no-vs-code). Order matters there, because some classes reference each other (`PubMigGuard` and `PartyPublicationMigrationBatch`; `PubMigEngine`, `PubMigConfig` and the trackers). Saving one of them first fails with "Invalid type" unless you follow the stub trick in 3b-manual.
 
 ### 3b. Deploy
 
-> **Tests are Path A only.** `PartyPublicationMigrationBatchTest`, `PubMigPreflightBatchTest` and `PubMigTestData` create PartyPublication records and read the 5 Path A fields, so they fail in a Path B org. **Path B:** delete those three files (and their `.cls-meta.xml`) before deploying, keep `PubMigRulesTest` (it needs neither path), and see the coverage note after the commands.
+> **Most tests are Path A only.** `PartyPublicationMigrationBatchTest`, `PubMigPreflightBatchTest`, `PubMigExistingMatchTest` and `PubMigTestData` create PartyPublication records and read the 5 Path A fields, so they fail in a Path B org. **Path B:** delete those four files (and their `.cls-meta.xml`) before deploying, keep `PubMigRulesTest` and `PubMigDuplicateReportTest` (they need neither path), and see the coverage note after the commands.
 
 **Path A**
 
@@ -280,11 +303,13 @@ cd partypublication-migration
 
 # Sandbox: deploy and run the tests in one step
 sf project deploy start --source-dir force-app --target-org target-org --test-level RunSpecifiedTests \
-  --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest
+  --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest \
+  --tests PubMigExistingMatchTest --tests PubMigDuplicateReportTest
 
 # Production: validate first (deploys nothing), then quick-deploy the validated job
 sf project deploy validate --source-dir force-app --target-org target-org --test-level RunSpecifiedTests \
-  --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest
+  --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest \
+  --tests PubMigExistingMatchTest --tests PubMigDuplicateReportTest
 sf project deploy quick --job-id <id from validate> --target-org target-org
 ```
 
@@ -292,16 +317,16 @@ sf project deploy quick --job-id <id from validate> --target-org target-org
 
 ```bash
 cd partypublication-migration/force-app/main/default/classes
-rm PartyPublicationMigrationBatchTest.cls* PubMigPreflightBatchTest.cls* PubMigTestData.cls*
+rm PartyPublicationMigrationBatchTest.cls* PubMigPreflightBatchTest.cls* PubMigExistingMatchTest.cls* PubMigTestData.cls*
 cd ../../../..
 
 # Sandbox (no tests are required to deploy to a sandbox)
 sf project deploy start --source-dir force-app --target-org target-org --test-level NoTestRun
 ```
 
-> **Path B in production: no tests cover the log tracker yet.** Salesforce requires 75% Apex coverage to deploy to production. With the Path A tests removed, the migration classes have no coverage of their own. Options: (1) accept that the org-wide coverage from your other tests carries the deployment (`--test-level RunLocalTests`), or (2) write tests for your path before the production deploy, using the Path A tests as a pattern. Run the whole migration in a sandbox first either way.
+> **Path B in production: no tests cover the log tracker yet.** Salesforce requires 75% Apex coverage to deploy to production. With the Path A tests removed, only `PubMigRulesTest` and `PubMigDuplicateReportTest` remain: they cover the rules and the duplicate report, not the migration itself. Options: (1) accept that the org-wide coverage from your other tests carries the deployment (`--test-level RunLocalTests`), or (2) write tests for your path before the production deploy, using the Path A tests as a pattern. Run the whole migration in a sandbox first either way.
 
-Without the CLI: in VS Code, right-click the `force-app` folder → **SFDX: Deploy Source to Org**. Or zip the folder and deploy it with Workbench (Migration → Deploy). Or deploy to a sandbox first and promote with an outbound change set (add all 17 classes).
+Without the CLI: in VS Code, right-click the `force-app` folder → **SFDX: Deploy Source to Org**. Or zip the folder and deploy it with Workbench (Migration → Deploy). Or deploy to a sandbox first and promote with an outbound change set (add all 23 classes).
 
 ### 3b-manual. Create the classes by hand (no CLI, no VS Code)
 
@@ -309,14 +334,14 @@ Use this when you can't or don't want to use a deployment tool.
 
 > **Where it works.** Sandbox, Developer Edition, scratch or trial org: yes. **Production: no.** Salesforce doesn't let you save Apex in a production org from Setup or the Developer Console. Create the classes in a sandbox first, then move them to production with an **outbound change set** or Workbench (see the end of 3b). Check your org's behavior if you are unsure.
 
-**What you need:** the 17 `.cls` files (not the `.cls-meta.xml` files) open in any text editor. For Path B you need 14, see the table. Do Steps 0–2 first, because the classes won't compile without `Publication`, `PublicationContributor` and the `PartyPublication` fields.
+**What you need:** the 23 `.cls` files (not the `.cls-meta.xml` files) open in any text editor. For Path B you need 19, see the table. Do Steps 0–2 first, because the classes won't compile without `Publication`, `PublicationContributor` and the `PartyPublication` fields.
 
 **How to create one class** (repeat for each row below):
 1. Setup → Quick Find **Apex Classes** → **New**. (Or Developer Console → File → New → Apex Class, type the name, OK.)
 2. Select everything in the editor and paste the **whole content** of the `.cls` file. The class name in the code must match the file name.
 3. Click **Save** (Developer Console: Ctrl/Cmd+S). If there are errors, they are shown under the editor. Fix the cause (usually an earlier class is missing), then save again.
 
-Before the first save of `PubMigConfig`, make the 3-0 edit (`USE_LOG_OBJECT = true` for Path B).
+Before you paste the real code of `PubMigConfig` (row 13), make the 3-0 edits (`USE_LOG_OBJECT = true` for Path B; the matching switches if you change them).
 
 **Create them in exactly this order:**
 
@@ -326,37 +351,46 @@ Before the first save of `PubMigConfig`, make the 3-0 edit (`USE_LOG_OBJECT = tr
 | 2 | `PubMigRules` | |
 | 3 | `PubMigInsertHook` | |
 | 4 | `PubMigStatusReader` | |
-| 5 | `PubMigTracker` | |
-| 6 | `PubMigEngine` | |
-| 7 | `PartyPublicationFieldTracker` | |
-| 8 | `PubMigLogTracker` | |
-| 9 | `PubMigConfig` | Make the 3-0 edit first |
-| 10 | `PubMigSummary` | |
-| 11 | **`PartyPublicationMigrationBatch`: temporary stub** | Paste only this line, not the real code: `public class PartyPublicationMigrationBatch {}` |
-| 12 | `PubMigGuard` | Compiles now because the stub exists |
-| 13 | **`PartyPublicationMigrationBatch`: real code** | Open the class from step 11, **replace** its content with the real `.cls` file, Save. Don't create a second class |
-| 14 | `PubMigPreflightBatch` | |
-| 15 | `PubMigTestData` | Path A only |
-| 16 | `PubMigRulesTest` | Both paths |
-| 17 | `PartyPublicationMigrationBatchTest` | Path A only |
-| 18 | `PubMigPreflightBatchTest` | Path A only |
+| 5 | `PubMigLinkReader` | |
+| 6 | `PubMigTracker` | |
+| 7 | `PubMigExistingMatch` | |
+| 8 | `PubMigReportFile` | |
+| 9 | **`PubMigConfig`: temporary stub** | Paste only this line, not the real code: `public class PubMigConfig { public static Boolean matchesExisting() { return false; } public static Boolean matchByDoi() { return false; } public static Boolean matchByExternalId() { return false; } }` |
+| 10 | `PubMigEngine` | Compiles now because the stub exists |
+| 11 | `PartyPublicationFieldTracker` | |
+| 12 | `PubMigLogTracker` | |
+| 13 | **`PubMigConfig`: real code** | Make the 3-0 edits first. Open the class from row 9, **replace** its content with the real `.cls` file, Save. Don't create a second class |
+| 14 | `PubMigSummary` | |
+| 15 | **`PartyPublicationMigrationBatch`: temporary stub** | Paste only this line, not the real code: `public class PartyPublicationMigrationBatch {}` |
+| 16 | `PubMigGuard` | Compiles now because the stub exists |
+| 17 | **`PartyPublicationMigrationBatch`: real code** | Open the class from row 15, **replace** its content with the real `.cls` file, Save. Don't create a second class |
+| 18 | `PubMigPreflightBatch` | |
+| 19 | `PubMigDuplicateReport` | |
+| 20 | `PubMigTestData` | Path A only |
+| 21 | `PubMigRulesTest` | Both paths |
+| 22 | `PubMigDuplicateReportTest` | Both paths |
+| 23 | `PartyPublicationMigrationBatchTest` | Path A only |
+| 24 | `PubMigPreflightBatchTest` | Path A only |
+| 25 | `PubMigExistingMatchTest` | Path A only |
 
-(The stub in step 11 is needed because `PubMigGuard` only uses the class name `PartyPublicationMigrationBatch`, while the real `PartyPublicationMigrationBatch` uses `PubMigGuard`. Neither can be saved first without the stub.)
+(The two stubs are needed because some classes use each other. `PubMigEngine` uses `PubMigConfig`, which uses the trackers, which use `PubMigEngine`. `PubMigGuard` only uses the class name `PartyPublicationMigrationBatch`, while the real `PartyPublicationMigrationBatch` uses `PubMigGuard`. None of them can be saved first without a stub.)
 
-**Path B:** skip rows 15, 17 and 18. That leaves 14 classes. The test classes are optional in a sandbox, but you need them if you move the classes to production with a change set.
+**Path B:** skip rows 20, 23, 24 and 25. That leaves 19 classes. The test classes are optional in a sandbox, but you need them if you move the classes to production with a change set.
 
-**Check:** Setup → **Apex Classes** → **Compile all classes**. Every class must show as valid. Then do 3c (steps 1 and 3). Run the tests from Setup → **Apex Test Execution** → *Select Tests* (Path A: all three test classes) or from Developer Console → Test → New Run.
+**Check:** Setup → **Apex Classes** → **Compile all classes**. Every class must show as valid. Then do 3c (steps 1 and 3). Run the tests from Setup → **Apex Test Execution** → *Select Tests* (Path A: all five test classes; Path B: `PubMigRulesTest` and `PubMigDuplicateReportTest`) or from Developer Console → Test → New Run.
 
 > Not tested in an org. I derived the order from the references between the classes. If a save fails with `Invalid type: <name>`, create `<name>` first.
 
 ### 3c. Check that it worked
 
-1. Setup → **Apex Classes** lists the 17 classes, none with a red "Not valid" flag.
+1. Setup → **Apex Classes** lists the 23 classes (Path B: 19), none with a red "Not valid" flag.
 2. If you didn't run the tests during the deploy, run them now (CLI below; without the CLI use Setup → Apex Test Execution):
    ```bash
    sf apex run test --target-org target-org --wait 10 --result-format human \
-     --class-names PartyPublicationMigrationBatchTest --class-names PubMigRulesTest --class-names PubMigPreflightBatchTest
+     --class-names PartyPublicationMigrationBatchTest --class-names PubMigRulesTest --class-names PubMigPreflightBatchTest \
+     --class-names PubMigExistingMatchTest --class-names PubMigDuplicateReportTest
    ```
+   **Path B:** run only `PubMigRulesTest` and `PubMigDuplicateReportTest`.
    Expected: every test passes. The tests create and delete their own data. They don't touch your real records.
 3. **Check the prerequisites without running anything.** Developer Console → Debug → **Open Execute Anonymous Window**, tick **Open Log**, run:
    ```apex
@@ -373,9 +407,9 @@ Before the first save of `PubMigConfig`, make the 3-0 edit (`USE_LOG_OBJECT = tr
 | `No such column 'ListingPlatformType' on entity 'Publication'` | Same as above | Same as above |
 | Many migration tests fail with `Expected: N, Actual: 0` | The migration refused to start because a prerequisite is missing | Run `PubMigGuard.problems(...)` from 3c and fix what it lists |
 | `Invalid type: PartyPublication` or `HealthcareProvider` (in a test class) | Life Sciences isn't enabled in this org | Deploy to an org that has Life Sciences |
-| `Invalid type` on a class that is in this project | You created the classes by hand in the wrong order | Follow the order in 3b-manual (including the stub for `PartyPublicationMigrationBatch`), or deploy all together |
+| `Invalid type` on a class that is in this project | You created the classes by hand in the wrong order | Follow the order in 3b-manual (including the stubs for `PubMigConfig` and `PartyPublicationMigrationBatch`), or deploy all together |
 | Test failure `prerequisitesPassInThisOrg` with "Setup incomplete: …" | A Step 1 field is missing or wrong, or the deploying user lacks a Step 2 permission | Fix what the message names |
-| **Path B:** test failures in `PartyPublicationMigrationBatchTest` / `PubMigPreflightBatchTest` | Those tests are Path A only | Delete the three Path A test files (3b) |
+| **Path B:** test failures in `PartyPublicationMigrationBatchTest` / `PubMigPreflightBatchTest` / `PubMigExistingMatchTest` | Those tests are Path A only | Delete the four Path A test files (3b) |
 | Test failures on `Status` / `Contributor Role` values | Party Publication defaults a picklist value that the target picklist doesn't have | Add the value to the target picklist (1c) |
 | Production: "code coverage below 75%" | Only the specified tests ran | Use `--test-level RunLocalTests` instead of `RunSpecifiedTests` |
 
@@ -440,11 +474,15 @@ Then Reports → **New Report** → *Party Publications (Migration)*:
 
 The new Publication and Publication Contributor records are created by the migration user at the time of the run. Their **Created Date** is the run date, not the original record's date. The paper's real date is in **Published Date**.
 
+**Publications you already have.** When a paper links to one of your Publications (3-0), the script fills in that Publication's **blank** fields and adds Contributors to it. It changes no value that is already there and deletes nothing. Because this is an update, your automation on Publication runs for it.
+
 ---
 
 ## Step 6: Run the pre-flight report and fix the data
 
-The pre-flight report is **read-only**: it creates and changes nothing. It finds papers that the migration would split into two Publications, so you can fix them first. It looks only at records that still have something to migrate: **Excluded** records and papers whose records are all **Migrated** are left out, so you can also run it again later.
+### 6a. The pre-flight report
+
+The pre-flight report changes none of your data: the only record it creates is the CSV File with its results (item 6 below). It finds papers that the migration would split into two Publications, and papers that already exist as a Publication you have, so you can fix them first. It looks only at records that still have something to migrate: **Excluded** records and papers whose records are all **Migrated** are left out, so you can also run it again later.
 
 **How to run it**
 
@@ -462,14 +500,17 @@ PubMigPreflightBatch.run();
 
    The same CSV is also saved as a **File** owned by that user: **Files** tab → **Owned by Me** → `Publication migration pre-flight <date> <time>` (file name `publication-migration-preflight.csv`). Use it if the email doesn't arrive. The email body names the File, or says why it couldn't be saved; the CSV is also written to the debug log.
 
-How to read the CSV:
+How to read the CSV. Columns: `Code`, `Title`, `PublicationDate`, `RowsWithIdentifier`, `RowsWithoutIdentifier`, `RecordIds` (the Party Publication records), `Action`, `ExistingPublicationIds`. The last two are filled only for the three `…EXISTING…` codes.
 
 | Code | Meaning | What to do |
 |---|---|---|
 | `MIXED_IDENTIFIER` | Records with the same Title and Publication Date where **some have a Publication Identifier and some don't**. They'd become **2 Publications**. | Fill in the missing identifier on the listed records (copy it from the sibling), then rerun the pre-flight |
 | `MULTIPLE_KEYS` | Same Title and Date, but different identifiers or journals | Review only. Often correct (for example, an erratum with its own DOI). Fix typos if you find them |
+| `EXISTING_PUBLICATION` | One Publication the migration didn't create already has the records' DOI (or External Identifier). **Action** `will link`: the records will be linked to it (3-0). `will duplicate`: the matching switch for that identifier is off, so a second Publication will be created | `will link`: nothing, unless that Publication isn't the same paper (then fix the identifier). `will duplicate`: accept it, or turn the switch on (3-0) |
+| `AMBIGUOUS_EXISTING` | **Two or more** Publications already have the identifier, and the switch is on. **Action** `will fail: merge the Publications first`: the records will fail with `AMBIGUOUS_EXISTING_PUBLICATION`. (With the switch off they are listed as `EXISTING_PUBLICATION`, `will duplicate`.) | Merge the Publications in `ExistingPublicationIds` into one (or remove the identifier from all but one), then rerun the pre-flight |
+| `POSSIBLE_EXISTING` | The records have **no** identifier, but a Publication has the same Title (ignoring case and punctuation) and Publication Date. **Action** `review`. The migration never links these automatically | If it's the same paper, put the same DOI on the listed records (and on the Publication, if it has none); they'll then link. Otherwise do nothing: a new Publication is created |
 
-Repeat (fix the data, run the pre-flight) until `MIXED_IDENTIFIER` is empty.
+Repeat (fix the data, run the pre-flight) until `MIXED_IDENTIFIER` and `AMBIGUOUS_EXISTING` are empty.
 
 Also fix before running:
 
@@ -479,6 +520,28 @@ Also fix before running:
   - **Path A:** set **Migration Status = Excluded** on the Party Publication record.
   - **Path B:** upsert a log row for each record with **Status = Excluded**. With Data Loader: operation **Upsert** on object *Publication Migration Log*, external ID field `SourceId__c`, CSV columns `SourceId__c` (the 18-character Party Publication Id) and `Status__c` (`Excluded`).
 
+### 6b. (Optional) Duplicate report
+
+The duplicate report looks at **every Publication** you have, whoever created it (by hand, an import or this migration), and lists likely duplicates. Run it before the migration to clean up papers that would otherwise fail with `AMBIGUOUS_EXISTING_PUBLICATION`, and again afterwards to check the result. Like the pre-flight, it changes none of your data; the only record it creates is the CSV File.
+
+Run it the same way as the pre-flight (6a, items 1–5), with this line:
+
+```apex
+PubMigDuplicateReport.run();
+```
+
+The email subject is `Publication duplicate report: <n> group(s) to review`. The CSV is attached and saved as a File: **Files** → **Owned by Me** → `Publication duplicate report <date> <time>` (file name `publication-duplicates.csv`). At most 2,000 findings are listed; the email body gives the total.
+
+Columns: `Code`, `Identifier`, `Title`, `PublishedDate`, `Publications` (how many), `WithoutIdentifier` (how many of them have no DOI or External Identifier), `PublicationIds`.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `DUPLICATE_DOI` | Two or more Publications have the same DOI (compared without `https://doi.org/` or `doi:`, ignoring case). With `MATCH_EXISTING_BY_DOI = true`, papers with this DOI fail with `AMBIGUOUS_EXISTING_PUBLICATION` until you merge them | Merge them into one Publication (or remove the DOI from all but one), then rerun the migration |
+| `DUPLICATE_EXTERNAL_ID` | Two or more Publications have the same External Identifier. Always listed, whatever `MATCH_EXISTING_BY_EXTERNAL_ID` is set to | Review. Merge them if they are the same paper. Leave them if the numbers come from different schemes (and keep that switch off) |
+| `POSSIBLE_DUPLICATE` | Same Title (ignoring case and punctuation) and Published Date, and at least one of them has no DOI or External Identifier | Review only. Merge them if they are the same paper |
+
+Publications with the same Title and date but **different** identifiers are treated as different papers and aren't listed. The report never merges or deletes anything: you decide and merge by hand.
+
 ---
 
 ## Step 7: Run the migration
@@ -486,9 +549,10 @@ Also fix before running:
 ### 7a. Before you press the button
 
 - [ ] Step 3c printed `OK: all prerequisites met`.
-- [ ] The pre-flight (Step 6) has no `MIXED_IDENTIFIER` findings, and you've dealt with missing dates and junk identifiers.
+- [ ] The pre-flight (Step 6) has no `MIXED_IDENTIFIER` or `AMBIGUOUS_EXISTING` findings, and you've dealt with missing dates and junk identifiers.
 - [ ] **Path A:** you turned off your automation on Party Publication ([Step 2](#path-a-only-turn-off-your-automation-on-party-publication-during-the-migration)) and read Step 5.
 - [ ] The switch in `PubMigConfig` matches your path (3-0). Step 3c confirms it.
+- [ ] The matching switches (3-0) are what you want. The pre-flight's `EXISTING_PUBLICATION` rows say "will link" or "will duplicate" for the current setting.
 - [ ] Optional **pilot** (recommended in a sandbox): mark all but about 20 records of different papers as Excluded (Path A: set Migration Status = Excluded with Data Loader or a list-view mass edit; Path B: upsert Excluded log rows as in Step 6), run once, check the results with Step 8, then undo the exclusions (Path A: set Migration Status back to blank; Path B: delete those log rows) and run again.
 
 ### 7b. Start the job
@@ -555,7 +619,7 @@ Contributors created:       12380 (reused: 11, removed by compensation: 0)
 
 1. Open the report (4b) to see failures by error code.
 2. Open the list view (4a). Each record's **Migration Message** (Path B: **Message**) says what's wrong and how to fix it.
-3. Fix the data, then **run Step 7 again**. Only Failed and not-yet-processed records are processed. Migrated and Excluded records are skipped, and Publications created by earlier runs are reused, so reruns don't create duplicates.
+3. Fix the data, then **run Step 7 again**. Only Failed and not-yet-processed records are processed. Migrated and Excluded records are skipped, and Publications created or linked by earlier runs are reused, so reruns don't create duplicates.
 
 ### Error codes (record status = Failed)
 
@@ -565,12 +629,15 @@ Contributors created:       12380 (reused: 11, removed by compensation: 0)
 | `PUBLICATION_CREATE_FAILED` | Salesforce rejected the new Publication; the platform error is in the message. Common cause: a **Status** or **Listing Platform Type** value missing from the Publication picklist (`INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST`). **All records of that paper in the batch** fail together | Act on the platform error (for example, add the picklist value in Object Manager → Publication) |
 | `CONTRIBUTOR_CREATE_FAILED` | Salesforce rejected the new Publication Contributor. Common cause: a **Party Role Type** value missing from **Contributor Role** | Act on the platform error (for example, add the value to Contributor Role) |
 | `CUSTOM_FIELD_WRITE_FAILED` | `Publication.PublicationCategory__c` rejected the category value (usually a missing picklist value, or the wrong field type) | Add the value to Publication Category, or change the field type (1b) |
+| `AMBIGUOUS_EXISTING_PUBLICATION` | Two or more Publications already have this record's DOI (or External Identifier, if that switch is on). The message lists their Ids. Nothing was created for the paper | Merge them into one Publication (or remove the identifier from all but one), then rerun. The duplicate report (6b) lists all such groups |
 
 ### Warnings (record status = Migrated; text in Migration Message)
 
 | Code | Meaning | Action |
 |---|---|---|
-| `PAPER_FIELD_CONFLICT` | This record's paper fields (named in the message) differ from the Publication, which was created from another record of the same paper. The Publication wasn't changed | Review. If this record's values are the right ones, edit the Publication |
+| `PAPER_FIELD_CONFLICT` | This record's paper fields (named in the message) differ from the Publication. Either the Publication was created from another record of the same paper, or it already existed and the record was linked to it (then only fields that are filled on both sides count). The Publication wasn't changed | Review. If this record's values are the right ones, edit the Publication |
+| `LINKED_TO_EXISTING_PUBLICATION` | The record was linked to a Publication that already had its identifier (3-0). No new Publication was created. If the blank fields couldn't be filled in, the message says why | Nothing. Check the Publication if you didn't expect it to exist |
+| `PUBLICATION_FIELDS_FILLED` | Blank fields on that existing Publication were filled in from this record. The message names the fields | Nothing. Fields that already had a value weren't changed |
 | `OWNER_INACTIVE_REASSIGNED` | The record's owner is inactive, so the new Publication is owned by the user who ran the migration | Reassign the Publication's owner if needed |
 
 ### Other sections of the summary email
@@ -579,6 +646,8 @@ Contributors created:       12380 (reused: 11, removed by compensation: 0)
 |---|---|---|
 | "Records whose migration status could NOT be saved" | Usually a validation rule, trigger, or flow on Party Publication blocked the status update. Everything the script created for these records was removed, so they're retried next run | Turn off the rule ([Step 2](#path-a-only-turn-off-your-automation-on-party-publication-during-the-migration)) or fix it, then rerun |
 | "ATTENTION: THE RUN DID NOT COMPLETE" | One or more chunks failed and were rolled back (see 7d) | Fix the cause, then rerun |
+| "Papers linked to existing Publications: <n>" | How many papers were linked to a Publication the migration didn't create, in this run | Nothing |
+| "Blank fields were filled in on these existing Publications, but the record they came from does not show it" | The fill-in worked, but that record's status couldn't be saved or it failed later. The filled-in values were kept (they only add data to a Publication you already had) | Fix the record's problem and rerun. The rerun links it again and changes nothing more |
 | "ACTION NEEDED: … could not be removed" | Very rare. The script created a record, couldn't link it, and also couldn't delete it | Delete the listed records manually **before** the next run, or that paper gets a duplicate |
 
 ### Check the results (Developer Console → Query Editor)
@@ -635,11 +704,22 @@ A PartyPublication record represents **one author of one paper**, so a paper wit
 | Different identifiers, same Title | No |
 | One record has the identifier and another doesn't | **No: 2 Publications.** The pre-flight report (Step 6) finds these |
 
-- **Which record's values are used?** The **oldest** record of the paper (by Created Date) creates the Publication from its own values. Values are never merged or overwritten. Later records whose values differ get a `PAPER_FIELD_CONFLICT` warning.
+- **Which record's values are used?** The **oldest** record of the paper (by Created Date) creates the Publication from its own values. Values from several records are never merged, and a value on a Publication is never overwritten. Later records whose values differ get a `PAPER_FIELD_CONFLICT` warning.
 - **Same person listed twice on one paper with the same role** → one contributor, shared by both records.
+- **On a Publication you already had** (linked, see below), the same person is never added twice: if the Publication already has a Contributor for that Party, in **any** role, the record links to it instead of creating another.
 - **Identifiers.** DOI-formatted values go to **Digital Object Identifier** in the bare form (`10.1038/abc`). Everything else (PMID, arXiv, NCT …) goes to **External Identifier** as entered.
 - **Publication Date.** *Each PartyPublication record must have its own Publication Date. The migration doesn't copy dates between records, even when they belong to the same publication. Records without a date are marked Failed and are migrated automatically on the next run after you add the date.*
-- **Existing Publications.** Only Publications created by this migration are reused. If you already created a paper by hand, the migration creates a second one.
+- **Existing Publications** (made by hand, by an import, or anything other than this migration):
+
+  | The paper's records have | And existing Publications | Result |
+  |---|---|---|
+  | A DOI, `MATCH_EXISTING_BY_DOI = true` (default) | **One** has the same DOI | **Linked** to it (`LINKED_TO_EXISTING_PUBLICATION`). Its blank fields are filled in from the oldest record being migrated (`PUBLICATION_FIELDS_FILLED`); fields that have a value are never changed. Records of the paper migrated in later runs are linked the same way |
+  | A DOI | **Two or more** have it | All records of the paper fail with `AMBIGUOUS_EXISTING_PUBLICATION`. Merge them, then rerun |
+  | Another identifier (PMID, NCT …), `MATCH_EXISTING_BY_EXTERNAL_ID = true` | Same, matched on External Identifier | Same as for a DOI |
+  | An identifier whose switch is off | Any | A new Publication is created (pre-flight: `EXISTING_PUBLICATION`, `will duplicate`) |
+  | No identifier | One with the same Title + date | A new Publication is created. Never linked automatically (pre-flight: `POSSIBLE_EXISTING`) |
+
+  The switches are in 3-0.
 
 ### Field mapping
 
@@ -753,7 +833,9 @@ Optionally also implement `PubMigStatusReader.statusBySource(ids)` so the pre-fl
 | Summary email: `Required object PublicationMigrationLog__c is missing` | The switch is `true` but you chose Path A, or you haven't created the object (1a-B) | Match the switch to your path (3-0) and redeploy, or create the object |
 | Summary email: `Required field PartyPublication.MigrationStatus__c is missing` | The switch is `false` but you chose Path B | Set `USE_LOG_OBJECT = true` (3-0) and redeploy |
 | **Path B:** a record isn't skipped although I marked it Excluded | The log row's `SourceId__c` isn't the 18-character Party Publication Id, or `Status__c` isn't exactly `Excluded` | Check the log row; Source Id must match exactly |
-| A paper became 2 Publications | Identifier on some records and not others, or a typo in Title/journal | Run the pre-flight (Step 6) before the migration. Afterwards, merge the two by hand |
+| A paper became 2 Publications | Identifier on some records and not others, a typo in Title/journal, or the paper already existed without an identifier (or with one whose matching switch is off) | Run the pre-flight (Step 6) before the migration. Afterwards, merge the two by hand; the duplicate report (6b) lists them |
+| Records failed with `AMBIGUOUS_EXISTING_PUBLICATION` | Two or more of your Publications have the paper's DOI | Merge them (the message lists the Ids), then rerun |
+| A record was linked to a Publication that isn't the same paper | The two share a DOI or (switch on) an External Identifier | Fix the wrong identifier. To move the record: delete its Contributor if the migration created it (not one you made), then Path A clear Migration Status and the Contributor lookup, Path B delete its log row; rerun |
 
 ---
 
@@ -763,7 +845,9 @@ Optionally also implement `PubMigStatusReader.statusBySource(ids)` so the pre-fl
 |---|---|---|
 | A paper with the identifier on some records and not others | 2 Publications | Pre-flight report (Step 6) |
 | No fuzzy matching | Typos in Title or journal ("Natrue") split a paper when there's no identifier | Pre-flight `MULTIPLE_KEYS`; fix before running |
-| Only Publications created by this script are reused | A paper you created by hand gets a second Publication | Merge manually afterwards |
+| Existing Publications are matched by identifier only (DOI by default; External Identifier if you turn it on) | A paper you created by hand **without** the identifier gets a second Publication | Pre-flight `POSSIBLE_EXISTING`: add the DOI before running, or merge afterwards |
+| The script doesn't merge Publications | Your existing duplicates (same DOI) make those papers fail with `AMBIGUOUS_EXISTING_PUBLICATION` | Duplicate report (6b), merge by hand, rerun |
+| Fill-ins on a Publication you already had are kept | If a record's status can't be saved, the Contributor it created is removed but the filled-in blank fields stay (the summary email lists them) | Nothing to undo in most cases; the values came from your own records |
 | Deleting a migrated Publication | Its contributors are deleted and the lookups cleared, but the records stay Migrated | **Path A:** clear Migration Status on those records and rerun. **Path B:** delete their log rows and rerun |
 | Changing the matching rules (`PubMigRules`) between runs | Records not yet migrated get different keys and won't find Publications from earlier runs | Change rules only before the first run (the placeholder list can be extended any time before a record is migrated) |
 | Switching between Path A and Path B after the first run | The new path can't see what the old path migrated, so every record is migrated again as a duplicate | Choose once (Step 0). To change paths in a sandbox, first do the reset below |
@@ -786,9 +870,11 @@ The job reads PartyPublication records oldest first (Created Date, then Id) in c
    ├─ 1. Which of these still need work?          (not Migrated, not Excluded)
    ├─ 2. Validate: Publication Date present?       no → Failed (MISSING_PUBLICATION_DATE)
    ├─ 3. Work out the paper key for each record    (R2)
-   ├─ 4. Does a Publication for that key exist?    yes → reuse   no → the oldest record creates it
-   ├─ 5. Create the missing Publications
-   ├─ 6. Create one Contributor per record         (or reuse an identical one) (R3)
+   ├─ 4. Does a Publication for that key exist?    from an earlier run → reuse
+   │                                               else one of yours has the DOI → link (R2)
+   │                                               else → the oldest record creates it
+   ├─ 5. Create the missing Publications; fill blank fields of linked ones
+   ├─ 6. Create one Contributor per record         (or reuse an existing one) (R3)
    ├─ 7. Save the result of every record           (R4)
    └─ 8. Clean up anything that could not be saved (R5)
 ```
@@ -826,12 +912,13 @@ The key is stored as a 64-character fingerprint (SHA-256) in `MigrationGroupKey_
 | Situation | What the script does |
 |---|---|
 | Records of one paper are in the **same chunk** | The oldest record creates the Publication. The others in the chunk use it. |
-| Records of one paper are in **different chunks or different runs** | Before creating, the script looks for a record that is already Migrated and has the same key, and uses that record's Publication. Only Publications created by this migration are found this way. |
-| The **same person with the same role** appears twice on one paper | One Contributor is created and both records point to it. |
+| Records of one paper are in **different chunks or different runs** | Before creating, the script looks for a record that is already Migrated and has the same key, and uses that record's Publication (created or linked by an earlier run). |
+| The paper **already exists** as a Publication you have, with the same DOI | The script links to it instead of creating one (switches in 3-0). Two or more with the DOI: the paper fails with `AMBIGUOUS_EXISTING_PUBLICATION`. |
+| The **same person with the same role** appears twice on one paper | One Contributor is created and both records point to it. (On a linked Publication: the same person in any role.) |
 
 Where a duplicate can still happen (by design):
 - One record has a DOI and another record of the same paper has none. They get different keys. The **pre-flight report** (Step 6) finds these before you migrate.
-- You already created the paper by hand. The script doesn't look at Publications it didn't create.
+- You already created the paper by hand **without** the identifier, or with an identifier whose matching switch is off (External Identifier by default). The pre-flight lists these as `POSSIBLE_EXISTING` or `EXISTING_PUBLICATION` "will duplicate".
 - You change the title, date or identifier of a record **after** other records of that paper were migrated. The new key no longer matches the old one.
 - You switch between Path A and Path B after the first run (Step 0).
 - A typo in the Title or Published On of records without an identifier ("Natrue"). The script does no fuzzy matching, because a wrong merge is silent data corruption while a duplicate is visible and can be fixed by hand.
@@ -839,7 +926,7 @@ Where a duplicate can still happen (by design):
 
 **Why the oldest record creates the Publication:** Created Date and Id never change, so the result is the same no matter where the chunk boundaries fall or when a retry happens. (Last Modified Date would not work: Path A's own status writes change it.)
 
-**Why the script doesn't match your existing Publications:** attaching migrated contributors to a Publication a person created by hand is harder to undo than a duplicate. So only Publications created by this migration are reused.
+**How the script matches your existing Publications:** only by identifier, because a DOI names one paper. With `MATCH_EXISTING_BY_DOI = true` (default), a paper links to the one Publication with the same DOI; External Identifier matching is off by default because numbers from different schemes can collide. On a linked Publication the script only **adds**: it fills blank fields and adds Contributors; it never changes a value you entered. Papers without an identifier are never linked automatically, because Title + date can match two different papers; the pre-flight lists them for you to decide. If two Publications share the DOI, the script can't tell which one is the paper, so it fails the records and you merge first.
 
 **A record without a Publication Date always fails**, even if another record of the same paper has one. The script never borrows a value from a sibling record.
 
@@ -850,7 +937,7 @@ Where a duplicate can still happen (by design):
 | No record of the paper has a date | All fail. No Publication is created until at least one is fixed |
 | No identifier and no date | Fails. After you add the date, the key includes it and the record groups correctly |
 
-The Publication takes its values from the **oldest** record only. Values from other records are never merged. If another record's values differ, it gets a `PAPER_FIELD_CONFLICT` warning in its message and the Publication isn't changed. Details of the field mapping: [How papers are matched](#how-papers-are-matched).
+The Publication takes its values from the **oldest** record only. Values from other records are never merged. If another record's values differ, it gets a `PAPER_FIELD_CONFLICT` warning in its message and the Publication isn't changed. On a linked Publication, the oldest record being migrated fills only its **blank** fields, and a conflict is reported only for fields that are filled on both sides. Details of the field mapping: [How papers are matched](#how-papers-are-matched).
 
 ### R3. How a PartyPublication record is linked to its Publication Contributor
 
@@ -859,7 +946,7 @@ The Publication takes its values from the **oldest** record only. Values from ot
 **How:**
 - For each valid record the script creates (or reuses) one **Publication Contributor** with: Publication = the paper's Publication, Contributor = the record's **Party**, Contributor Role = the record's **Party Role Type**.
 - Author Sequence stays blank (the source has no author order) and Is Equal Contribution is `false`. Any party type (Healthcare Provider, Individual, Account) is copied 1:1 from Party to Contributor; the script does no lookup or resolution. The Contributor's derived lookups fill in automatically.
-- **Reuse rule:** if a Contributor with the same Publication + Party + Role already exists, the script links to it instead of creating another one.
+- **Reuse rule:** if a Contributor with the same Publication + Party + Role already exists, the script links to it instead of creating another one. On a Publication you already had (linked, R2), a Contributor for the same Party in **any** role is reused, so the same person isn't listed twice.
 - The link is saved on the record's tracking data:
 
 | | Where the link is stored |
@@ -873,7 +960,7 @@ The Publication takes its values from the **oldest** record only. Values from ot
 ```
 
 - To find the Publication of a record, follow the Contributor: `PublicationContributor__r.PublicationId`.
-- The script **never edits or deletes** a Publication or Contributor that already exists. It only creates new ones.
+- The script **never deletes** a Publication or Contributor that already exists, and never edits a Contributor. The one edit it makes to an existing Publication is to fill **blank** fields of a Publication a paper is linked to (R2).
 
 ### R4. How we track the status
 
@@ -890,7 +977,7 @@ Every record has one state:
 
 What is saved for each record: **Status, Error Code, Message, paper key, Contributor link**. (Path A: five fields on PartyPublication. Path B: one row in the log object.)
 
-- **Warnings** (`PAPER_FIELD_CONFLICT`, `OWNER_INACTIVE_REASSIGNED`) are stored in the Message of a **Migrated** record. They don't block anything.
+- **Warnings** (`PAPER_FIELD_CONFLICT`, `OWNER_INACTIVE_REASSIGNED`, `LINKED_TO_EXISTING_PUBLICATION`, `PUBLICATION_FIELDS_FILLED`) are stored in the Message of a **Migrated** record. They don't block anything. Keep the `LINKED_TO_EXISTING_PUBLICATION` line: later records of the same paper read it to follow the linked rules.
 - The script saves the state **after** the Publication and Contributor are created, in the same transaction. A record is therefore never Migrated without a Contributor.
 - The script **only writes a record when something changed** compared to the last run. A rerun that finds the same failure for a record leaves it untouched.
 - Path A writes only the five migration fields on PartyPublication. Path B writes nothing on PartyPublication.
@@ -901,7 +988,7 @@ What is saved for each record: **Status, Error Code, Message, paper key, Contrib
 |---|---|---|
 | One record is invalid (no date, Publication or Contributor can't be created) | Marks it **Failed** with a code and message. The rest of the chunk continues. | Fix the data, rerun |
 | A Publication can't be created | All records of that paper in the chunk are marked Failed with the same error | One fix, then rerun |
-| A Publication or Contributor was created but its state could not be saved (for example one of your validation rules blocks the write on Path A) | **Compensation:** the script deletes what it just created in this run. It never deletes anything from earlier runs. | The record stays unprocessed; the next run retries it with no duplicates. The summary email lists the record Ids that could not be saved |
+| A Publication or Contributor was created but its state could not be saved (for example one of your validation rules blocks the write on Path A) | **Compensation:** the script deletes what it just created in this run. It never deletes anything from earlier runs, and never anything you created. Blank fields it filled in on a Publication you already had stay filled (the summary email lists them). | The record stays unprocessed; the next run retries it with no duplicates. The summary email lists the record Ids that could not be saved |
 | A Publication was created but none of its records ended up Migrated (for example every Contributor failed) | The new Publication is deleted too, otherwise nothing would point to it and the rerun would create a second one | Fix the cause, rerun |
 | An unexpected error in a chunk | The whole chunk is rolled back, the job continues with the next chunk, and the summary email lists the chunk | The chunk's records stay unprocessed; rerun |
 | A governor limit is hit | The platform rolls back that chunk | Rerun |
@@ -934,8 +1021,9 @@ How to redo a record on purpose:
 ### R7. What the script never does
 
 - Never deletes or edits PartyPublication records (Path A writes only the five migration fields; Path B writes nothing).
-- Never edits or deletes an existing Publication or Contributor.
-- Never merges values from several records into one Publication.
+- Never deletes an existing Publication or Contributor, and never edits a Contributor. On an existing Publication it only fills blank fields, and only when a paper is linked to it (R2). It never changes a value that is already there.
+- Never links a paper without an identifier to an existing Publication, and never picks one of several Publications with the same identifier.
+- Never merges Publications, and never merges values from several records into one Publication.
 - Never creates Publication Venue, Contributor Affiliation, notes or attachments (Step 9).
 - Never runs two migrations at once.
 
@@ -945,11 +1033,15 @@ How to redo a record on purpose:
 |---|---|---|
 | What is created | Only Publication and Publication Contributor | Publication Venue and Contributor Affiliation need data the source doesn't have |
 | Several records of one paper | One Publication, one Contributor per record | The source repeats the paper once per author; the target stores the paper once |
-| Match your hand-made Publications | No | Safer to leave a visible duplicate than to attach migrated people to a record you own |
+| Match your hand-made Publications | By DOI, on by default; by External Identifier, off by default (3-0) | A DOI names one paper, so linking is safe and avoids a duplicate you'd have to merge. External Identifiers from different schemes can collide, so you opt in. Title + date alone is never enough: the pre-flight lists those for you |
+| Two or more Publications with the same identifier | Fail the paper (`AMBIGUOUS_EXISTING_PUBLICATION`) | Picking one would be a guess. The duplicate report lists them; you merge |
+| Values on a linked Publication | Fill blank fields only | Adds data without overwriting anything you entered |
+| Same person on a linked Publication | Reuse their Contributor in any role | A person you already listed isn't added a second time |
 | Second key (Title + Date) when a DOI is missing | No | A wrong merge is silent; a duplicate is visible. The pre-flight report finds the cases before you run |
 | Borrow a missing date from a sibling | No | Each record keeps its own data; you fix the record |
-| Update existing Publications and Contributors | Never | Protects edits you make after the migration |
+| Update existing Publications and Contributors | Never, except filling blank fields of a linked Publication | Protects edits you make, before and after the migration |
 | Delete anything | Only records created in the same transaction (compensation) | Never your data |
+| Reports (pre-flight, duplicate report) | Email the CSV and save it as a File | The File is kept even if the email doesn't arrive; neither report changes your data |
 | Keep the original Created Date and creator | No | New records get the run date and the migration user; the paper's real date is in Published Date. No "Set Audit Fields" permission is needed |
 | Migrate your custom fields, notes and attachments | No, but Step 9 shows how | The Contributor link makes it possible, and the fields differ per customer |
 | One bad record fails the job | No | Each record fails on its own with a code and a fix, and the rest continue |
