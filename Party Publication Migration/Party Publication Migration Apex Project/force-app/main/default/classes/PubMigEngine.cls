@@ -12,8 +12,10 @@
  *   DML   3  tracker.record                       migration fields only
  *   DML 4-5  compensation deletes                 only records created in THIS transaction
  *
- * No SOQL or DML inside loops. Never deletes or edits customer data; never updates an existing
- * Publication or Contributor (I6).
+ * No SOQL or DML inside loops. Never deletes customer data. On an existing Publication, only fills in
+ * blank fields and never overwrites a non-blank value; never updates an existing Contributor (I6).
+ * Filled-in fields are kept if the row's status write fails; compensation deletes only records
+ * created in this transaction.
  */
 public without sharing class PubMigEngine {
 
