@@ -4,7 +4,7 @@
  *
  * All field access is dynamic so the class compiles before the customer creates the fields.
  */
-public without sharing class PartyPublicationFieldTracker implements PubMigTracker, PubMigStatusReader {
+public without sharing class PartyPublicationFieldTracker implements PubMigTracker, PubMigStatusReader, PubMigLinkReader {
 
     public static final String F_LOOKUP = 'PublicationContributor__c';
     public static final String F_STATUS = 'MigrationStatus__c';
@@ -17,6 +17,9 @@ public without sharing class PartyPublicationFieldTracker implements PubMigTrack
     /** Test-only: number of PartyPublication rows this tracker has sent to update (verifies I7). */
     @TestVisible
     private static Integer rowsUpdated = 0;
+
+    /** Set by existingPublicationByGroupKey(), read by linkedGroupKeys(). */
+    private Set<String> lastLinkedKeys = new Set<String>();
 
     private static final String ELIGIBLE_FILTER =
         '(' + F_STATUS + ' = null OR ' + F_STATUS + ' = \'' + PubMigOutcome.STATUS_FAILED + '\') AND ' + F_LOOKUP + ' = null';
@@ -112,20 +115,33 @@ public without sharing class PartyPublicationFieldTracker implements PubMigTrack
 
     public Map<String, Id> existingPublicationByGroupKey(Set<String> groupKeys) {
         Map<String, Id> result = new Map<String, Id>();
+        lastLinkedKeys = new Set<String>();
         if (groupKeys == null || groupKeys.isEmpty()) {
             return result;
         }
         String relationship = F_LOOKUP.removeEnd('__c') + '__r';
-        String soql = 'SELECT ' + F_KEY + ', ' + relationship + '.PublicationId FROM PartyPublication' +
+        String soql = 'SELECT ' + F_KEY + ', ' + F_MESSAGE + ', ' + relationship + '.PublicationId FROM PartyPublication' +
             ' WHERE ' + F_KEY + ' IN :groupKeys AND ' + F_LOOKUP + ' != null ORDER BY CreatedDate, Id';
         for (SObject r : Database.query(soql)) {
             String key = (String) r.get(F_KEY);
             SObject contributor = r.getSObject(relationship);
-            if (!result.containsKey(key) && contributor != null && contributor.get('PublicationId') != null) {
-                result.put(key, (Id) contributor.get('PublicationId'));
+            Id pubId = contributor == null ? null : (Id) contributor.get('PublicationId');
+            if (pubId == null) {
+                continue;
+            }
+            if (!result.containsKey(key)) {
+                result.put(key, pubId); // oldest row wins
+            }
+            if (pubId == result.get(key) && PubMigEngine.recordsLink((String) r.get(F_MESSAGE))) {
+                lastLinkedKeys.add(key);
             }
         }
         return result;
+    }
+
+    /** PubMigLinkReader: keys from the last existingPublicationByGroupKey() whose Publication earlier rows were linked to. */
+    public Set<String> linkedGroupKeys() {
+        return lastLinkedKeys.clone();
     }
 
     /** For the pre-flight report. Empty before the status field exists (setup guide Step 1). */

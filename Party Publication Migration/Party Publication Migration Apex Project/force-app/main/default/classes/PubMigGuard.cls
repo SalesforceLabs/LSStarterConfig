@@ -50,6 +50,39 @@ public without sharing class PubMigGuard {
         }
         problems.addAll(fieldSecurityProblems('Publication', pubFields, PUBLICATION_FIELDS));
         problems.addAll(fieldSecurityProblems('PublicationContributor', ctrb.fields.getMap(), CONTRIBUTOR_FIELDS));
+        if (PubMigConfig.matchesExisting()) {
+            problems.addAll(matchingProblems(pub, pubFields));
+        }
+        return problems;
+    }
+
+    /**
+     * D10c: linking to existing Publications reads their identifiers and fills in their blank paper fields,
+     * so the running user needs edit on Publication and on every paper field. Reports only what the create
+     * checks above didn't: a field (or the object) that already failed them isn't listed a second time.
+     */
+    private static List<String> matchingProblems(Schema.DescribeSObjectResult pub, Map<String, Schema.SObjectField> pubFields) {
+        List<String> problems = new List<String>();
+        String why = ', needed to link to and fill in existing Publications (PubMigConfig: MATCH_EXISTING_BY_DOI or ' +
+            'MATCH_EXISTING_BY_EXTERNAL_ID is on; set both to false to skip this).';
+        if (pub.isCreateable() && pub.isDeletable() && !pub.isUpdateable()) {
+            problems.add('Running user lacks edit on Publication' + why);
+        }
+        for (String name : PubMigRules.PAPER_FIELDS) {
+            Schema.SObjectField f = pubFields.get(name.toLowerCase());
+            if (f == null) {
+                continue; // already reported as missing
+            }
+            Schema.DescribeFieldResult d = f.getDescribe();
+            if (!d.isCreateable()) {
+                continue; // already reported by the create checks
+            }
+            if (!d.isUpdateable()) {
+                problems.add('Running user lacks edit field-level security on Publication.' + name + why);
+            } else if ((name == PubMigRules.FIELD_DOI || name == PubMigRules.FIELD_EXTERNAL_ID) && !d.isAccessible()) {
+                problems.add('Running user lacks read field-level security on Publication.' + name + why);
+            }
+        }
         return problems;
     }
 

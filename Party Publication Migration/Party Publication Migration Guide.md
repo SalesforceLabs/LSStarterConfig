@@ -112,9 +112,9 @@ Wherever a step below applies to only one path it is marked **Path A** or **Path
 |---|---|
 | PartyPublication is available | Setup → Object Manager → **Party Publication** exists |
 | Publications is available | Setup → Object Manager → **Publication** and **Publication Contributor** exist |
-| The org is on API version **68.0** or later | Setup → Apex Classes → any class → Version settings |
+| The org is on API version **69.0** or later | Setup → Apex Classes → any class → Version settings |
 | Running user is a System Administrator (or equivalent) with **Author Apex** (needed for Execute Anonymous and to deploy) | Setup → Users → the user → Profile → System Permissions |
-| In a **sandbox**: email deliverability is **All email** | Setup → Email → Deliverability → Access level. Sandboxes default to *System email only*, which can stop the summary emails from arriving. The migration still works; you would read the results with the Step 8 queries instead |
+| In a **sandbox**: email deliverability is **All email** | Setup → Email → Deliverability → Access level. Sandboxes default to *System email only*, which can stop the summary emails from arriving. The migration still works; you would read the results with the Step 8 queries instead, and the pre-flight CSV from **Files** (Step 4) |
 | (**Optional**, if you would like to use CLI to deploy the Apex class) Salesforce CLI (`sf`) and the source folder `partypublication-migration/` on your machine, **or** VS Code with Salesforce Extensions | `sf --version` |
 
 ---
@@ -203,7 +203,9 @@ The migration runs as **the user who starts it** (a System Administrator is fine
 | Read access to **Party Publication** and its fields | both |
 | Read and **edit** on the 5 fields you created in 1a | Path A |
 | Read, create and edit on the log object and its 7 fields | Path B |
-| The Publications access your org needs (permission set licenses, system permissions) | both |
+| The Publications access your org needs: a **permission set license** that includes Publication and Publication Contributor (for example **Life Science Commercial**), the user permission that comes with it, and the object permissions above in a **permission set tied to that license** | both |
+
+> **Publications are licensed objects.** A permission set that isn't tied to a license that includes Publications grants nothing on them, even if Create, Edit and Delete are ticked; the check in 3c then reports "lacks create/delete on Publication". In a test org, giving the user **Life Science Commercial**, its user permission (API name `IndustriesLSC4CEUser`, "Gives users access to Customer Engagement features") and a permission set created with that license was enough. Other licenses may grant only Read and Edit on Publication, which isn't enough. Also, Delete on Publication depends on Edit.
 
 An administrator usually has all of this. The one common gap is **field-level security on the fields you created in Step 1**: make them visible and editable for the user's profile or a permission set.
 
@@ -223,7 +225,7 @@ If a validation rule blocks the update, the script undoes what it created for th
 
 **Do Step 0, Step 1 and Step 2 first.** The checks in 3c fail without the fields (Path A) or the log object (Path B).
 
-The source is in `force-app/main/default/classes/`: **17 Apex classes** (13 production, 4 test). Each has a `.cls-meta.xml` file next to it (API version 68.0).
+The source is in `force-app/main/default/classes/`: **23 Apex classes** (17 production, 6 test). Each has a `.cls-meta.xml` file next to it (API version 69.0).
 
 ### 3-0. Set the switch (the only code edit you make)
 
@@ -250,14 +252,18 @@ Save the file **before** you deploy, and don't change it afterwards (see Step 0:
 | `PubMigInsertHook` | Empty extension point (interface). Production runs don't use it; tests use it to simulate failures | none |
 | `PubMigTracker` | Interface: where migration status is stored | `PubMigOutcome` |
 | `PubMigStatusReader` | Interface: lets the pre-flight read each record's status from either tracker | none |
-| `PartyPublicationFieldTracker` | **Path A** tracker: stores status in the 5 fields from 1a | `PubMigTracker`, `PubMigStatusReader`, `PubMigOutcome`, `PubMigEngine` |
-| `PubMigLogTracker` | **Path B** tracker: stores status in the log object from 1a-B | `PubMigTracker`, `PubMigStatusReader`, `PubMigOutcome`, `PubMigEngine` |
-| `PubMigEngine` | Processes one batch of records | `PubMigTracker`, `PubMigRules`, `PubMigOutcome`, `PubMigInsertHook` |
+| `PubMigLinkReader` | Interface: lets the engine see which papers earlier runs linked to an existing Publication | none |
+| `PubMigExistingMatch` | Finds existing Publications with the same DOI (or External Identifier) | `PubMigRules` |
+| `PubMigReportFile` | Saves a report's CSV as a File for the user who ran it, so it's kept if the email doesn't arrive | none |
+| `PartyPublicationFieldTracker` | **Path A** tracker: stores status in the 5 fields from 1a | `PubMigTracker`, `PubMigStatusReader`, `PubMigLinkReader`, `PubMigOutcome`, `PubMigEngine` |
+| `PubMigLogTracker` | **Path B** tracker: stores status in the log object from 1a-B | `PubMigTracker`, `PubMigStatusReader`, `PubMigLinkReader`, `PubMigOutcome`, `PubMigEngine` |
+| `PubMigEngine` | Processes one batch of records | `PubMigTracker`, `PubMigLinkReader`, `PubMigRules`, `PubMigOutcome`, `PubMigInsertHook`, `PubMigExistingMatch`, `PubMigConfig` |
 | `PubMigGuard` | Checks fields, permissions and concurrent runs before starting | `PubMigTracker`, `PubMigRules`, `PartyPublicationMigrationBatch` |
 | `PubMigSummary` | Counters and the summary email | `PubMigEngine`, `PubMigOutcome` |
 | `PartyPublicationMigrationBatch` | **The migration job (entry point)** | the classes above |
-| `PubMigPreflightBatch` | **Pre-flight report (entry point, read-only)** | `PubMigRules`, `PubMigOutcome`, `PubMigConfig`, `PubMigStatusReader` |
-| `PartyPublicationMigrationBatchTest`, `PubMigPreflightBatchTest`, `PubMigRulesTest`, `PubMigTestData` | Tests and test data | all of the above |
+| `PubMigPreflightBatch` | **Pre-flight report (entry point; changes none of your data, only saves the CSV File)** | `PubMigRules`, `PubMigOutcome`, `PubMigConfig`, `PubMigStatusReader`, `PubMigExistingMatch`, `PubMigReportFile` |
+| `PubMigDuplicateReport` | **Duplicate report (entry point; changes none of your data, only saves the CSV File)**: Publications that share a DOI, External Identifier, or Title + Date | `PubMigRules`, `PubMigExistingMatch`, `PubMigReportFile` |
+| `PartyPublicationMigrationBatchTest`, `PubMigPreflightBatchTest`, `PubMigRulesTest`, `PubMigExistingMatchTest`, `PubMigDuplicateReportTest`, `PubMigTestData` | Tests and test data | all of the above |
 
 > **Best: deploy all 17 in one deployment** (CLI, VS Code, Workbench, change set). A deployment compiles them together.
 > **No deployment tool? You can create them by hand** in a sandbox or developer org: see [3b-manual](#3b-manual-create-the-classes-by-hand-no-cli-no-vs-code). Order matters there, because `PubMigGuard` and `PartyPublicationMigrationBatch` reference each other. Saving one of them first fails with "Invalid type" unless you follow the stub trick in 3b-manual.
@@ -454,6 +460,8 @@ PubMigPreflightBatch.run();
 5. Nothing visible happens; the call only queues a background job. Watch it in Setup → **Apex Jobs** (Class = `PubMigPreflightBatch`) until Status is **Completed**.
 6. The user who ran it gets an email, subject `Publication migration pre-flight: <n> group(s) to review`, with the findings as a **CSV attachment**. `0 group(s)` means nothing to fix. At most 2,000 findings are attached; the email body gives the total.
 
+   The same CSV is also saved as a **File** owned by that user: **Files** tab → **Owned by Me** → `Publication migration pre-flight <date> <time>` (file name `publication-migration-preflight.csv`). Use it if the email doesn't arrive. The email body names the File, or says why it couldn't be saved; the CSV is also written to the debug log.
+
 How to read the CSV:
 
 | Code | Meaning | What to do |
@@ -537,7 +545,7 @@ Contributors created:       12380 (reused: 11, removed by compensation: 0)
 |---|---|---|
 | Subject `Publication migration did not start`, body **THE RUN DID NOT START** | A prerequisite is missing, or another migration job is running. The body lists each problem. Nothing was created or changed | Fix what it lists (usually Step 1 or Step 2) and run again |
 | Subject `Publication migration INCOMPLETE: …`, body **ATTENTION: THE RUN DID NOT COMPLETE** | Some chunks threw an exception. Their records have no status, and nothing was created for them (the chunk was rolled back). The email shows the exception text | Fix the cause the message names, or rerun with smaller chunks (`…(), 50)`) if it mentions a governor limit. Then rerun. The counts above that line don't include those records |
-| No email at all | Email deliverability is "System email only" (sandbox), or the job was aborted | Check Setup → Apex Jobs for the final status, then use the queries in Step 8 |
+| No email at all | Email deliverability is "System email only" (sandbox), the org can't send from its sender address, or the job was aborted. Salesforce may accept the email and drop it later, so the job can't tell | Check Setup → Apex Jobs for the final status, then use the queries in Step 8. The pre-flight and duplicate report CSVs are also saved in **Files** (Owned by Me) |
 
 ---
 

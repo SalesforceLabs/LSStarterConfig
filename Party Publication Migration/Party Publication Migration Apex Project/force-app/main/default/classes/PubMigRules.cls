@@ -168,10 +168,49 @@ public inherited sharing class PubMigRules {
         return diffs;
     }
 
+    /**
+     * For a Publication the migration didn't create (D4): paper fields where BOTH values are non-blank and differ.
+     * A blank on either side isn't a conflict (a blank Publication field is filled in instead).
+     * DOI and External Identifier are compared by group key, so 'https://doi.org/10.1/ABC' equals '10.1/abc'.
+     */
+    public static List<String> differingNonBlankFields(SObject candidate, SObject actual) {
+        List<String> diffs = new List<String>();
+        for (String f : PAPER_FIELDS) {
+            Object a = candidate.get(f);
+            Object b = actual.get(f);
+            if (isBlank(a) || isBlank(b)) {
+                continue;
+            }
+            if ((f == FIELD_DOI || f == FIELD_EXTERNAL_ID)
+                && groupKey((String) a, null, null, null) == groupKey((String) b, null, null, null)) {
+                continue;
+            }
+            if (!sameValue(f, a, b)) {
+                diffs.add(f);
+            }
+        }
+        return diffs;
+    }
+
+    /** Paper fields that are blank on the Publication and non-blank on the candidate: the ones to fill in (D4). */
+    public static List<String> fillableFields(SObject candidate, SObject actual) {
+        List<String> fields = new List<String>();
+        for (String f : PAPER_FIELDS) {
+            if (isBlank(actual.get(f)) && !isBlank(candidate.get(f))) {
+                fields.add(f);
+            }
+        }
+        return fields;
+    }
+
+    public static Boolean isBlank(Object v) {
+        return v == null || (v instanceof String && String.isBlank((String) v));
+    }
+
     @TestVisible
     private static Boolean sameValue(String field, Object a, Object b) {
-        Boolean aBlank = a == null || (a instanceof String && String.isBlank((String) a));
-        Boolean bBlank = b == null || (b instanceof String && String.isBlank((String) b));
+        Boolean aBlank = isBlank(a);
+        Boolean bBlank = isBlank(b);
         if (aBlank || bBlank) {
             return aBlank && bBlank;
         }
