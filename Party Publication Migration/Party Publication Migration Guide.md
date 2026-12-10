@@ -379,7 +379,7 @@ Before you paste the real code of `PubMigConfig` (row 13), make the 3-0 edits (`
 
 **Check:** Setup → **Apex Classes** → **Compile all classes**. Every class must show as valid. Then do 3c (steps 1 and 3). Run the tests from Setup → **Apex Test Execution** → *Select Tests* (Path A: all five test classes; Path B: `PubMigRulesTest` and `PubMigDuplicateReportTest`) or from Developer Console → Test → New Run.
 
-> Not tested in an org. I derived the order from the references between the classes. If a save fails with `Invalid type: <name>`, create `<name>` first.
+> Tested in a trial org with the Developer Console, one class per save in this order, for Path A (25 rows) and Path B (21 rows). Every class saved and all tests passed. If a save fails with `Invalid type: <name>`, create `<name>` first.
 
 ### 3c. Check that it worked
 
