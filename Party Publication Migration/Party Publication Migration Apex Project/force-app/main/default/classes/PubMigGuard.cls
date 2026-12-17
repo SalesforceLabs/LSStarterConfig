@@ -44,7 +44,7 @@ public without sharing class PubMigGuard {
             problems.add('Running user lacks edit field-level security on Publication.' + PubMigRules.CATEGORY_FIELD + '.');
         }
         if (PubMigRules.LISTING_FIELD == null) {
-            problems.add('Required field Publication.ListingPlatformType is missing in this org.');
+            problems.add('Required field Publication.ListingPlatform (Listing Platform) is missing, or the running user has no field-level security on it.');
         } else if (!pubFields.get(PubMigRules.LISTING_FIELD.toLowerCase()).getDescribe().isCreateable()) {
             problems.add('Running user lacks edit field-level security on Publication.' + PubMigRules.LISTING_FIELD + '.');
         }

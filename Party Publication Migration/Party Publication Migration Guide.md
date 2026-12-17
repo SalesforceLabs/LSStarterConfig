@@ -187,7 +187,7 @@ The script copies these values as they are. If a value is missing from the targe
 | Party Publication field | Must exist in | Error if missing |
 |---|---|---|
 | Status | Publication → **Status** | `PUBLICATION_CREATE_FAILED` |
-| Listing Platform Type | Publication → **Listing Platform Type** | `PUBLICATION_CREATE_FAILED` |
+| Listing Platform Type | Publication → **Listing Platform** (`ListingPlatform`; called Listing Platform Type in some orgs) | `PUBLICATION_CREATE_FAILED` |
 | Party Role Type | Publication Contributor → **Contributor Role** | `CONTRIBUTOR_CREATE_FAILED` |
 | Publication Category | Publication → **Publication Category** (1b) | `CUSTOM_FIELD_WRITE_FAILED` |
 
@@ -404,7 +404,7 @@ Before you paste the real code of `PubMigConfig` (row 13), make the 3-0 edits (`
 | Error | Cause | Fix |
 |---|---|---|
 | `Invalid type: Publication` / `PublicationContributor` | Publications aren't enabled, or the classes' API version is too old | Enable Publications. If it's already enabled, raise `<apiVersion>` in every `*.cls-meta.xml` to your org's current version |
-| `No such column 'ListingPlatformType' on entity 'Publication'` | Same as above | Same as above |
+| `No such column 'ListingPlatformType' on entity 'PartyPublication'` | Same as above | Same as above |
 | Many migration tests fail with `Expected: N, Actual: 0` | The migration refused to start because a prerequisite is missing | Run `PubMigGuard.problems(...)` from 3c and fix what it lists |
 | `Invalid type: PartyPublication` or `HealthcareProvider` (in a test class) | Life Sciences isn't enabled in this org | Deploy to an org that has Life Sciences |
 | `Invalid type` on a class that is in this project | You created the classes by hand in the wrong order | Follow the order in 3b-manual (including the stubs for `PubMigConfig` and `PartyPublicationMigrationBatch`), or deploy all together |
@@ -626,7 +626,7 @@ Contributors created:       12380 (reused: 11, removed by compensation: 0)
 | Code | What happened | How to fix |
 |---|---|---|
 | `MISSING_PUBLICATION_DATE` | The record has no Publication Date | Fill in Publication Date on **this** record |
-| `PUBLICATION_CREATE_FAILED` | Salesforce rejected the new Publication; the platform error is in the message. Common cause: a **Status** or **Listing Platform Type** value missing from the Publication picklist (`INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST`). **All records of that paper in the batch** fail together | Act on the platform error (for example, add the picklist value in Object Manager → Publication) |
+| `PUBLICATION_CREATE_FAILED` | Salesforce rejected the new Publication; the platform error is in the message. Common cause: a **Status** or **Listing Platform** value missing from the Publication picklist (`INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST`). **All records of that paper in the batch** fail together | Act on the platform error (for example, add the picklist value in Object Manager → Publication) |
 | `CONTRIBUTOR_CREATE_FAILED` | Salesforce rejected the new Publication Contributor. Common cause: a **Party Role Type** value missing from **Contributor Role** | Act on the platform error (for example, add the value to Contributor Role) |
 | `CUSTOM_FIELD_WRITE_FAILED` | `Publication.PublicationCategory__c` rejected the category value (usually a missing picklist value, or the wrong field type) | Add the value to Publication Category, or change the field type (1b) |
 | `AMBIGUOUS_EXISTING_PUBLICATION` | Two or more Publications already have this record's DOI (or External Identifier, if that switch is on). The message lists their Ids. Nothing was created for the paper | Merge them into one Publication (or remove the identifier from all but one), then rerun. The duplicate report (6b) lists all such groups |
@@ -731,7 +731,8 @@ A PartyPublication record represents **one author of one paper**, so a paper wit
 | Summary | Abstract Text |
 | Publication Identifier | Digital Object Identifier *or* External Identifier |
 | URL | Publication URL |
-| Citation Count, Impact Factor, Status, Listing Platform Type | same-named fields |
+| Citation Count, Impact Factor, Status | same-named fields |
+| Listing Platform Type | Listing Platform (`ListingPlatform`; the script also accepts the earlier name `ListingPlatformType`) |
 | Publication Category | Publication Category (`PublicationCategory__c`) |
 | Owner | Owner (inactive owner → the running user) |
 
@@ -1046,5 +1047,5 @@ How to redo a record on purpose:
 | Migrate your custom fields, notes and attachments | No, but Step 9 shows how | The Contributor link makes it possible, and the fields differ per customer |
 | One bad record fails the job | No | Each record fails on its own with a code and a fix, and the rest continue |
 | Where the status is kept | Your choice: Path A or Path B | Some customers can't accept updates on PartyPublication (Step 0) |
-| Check target picklist values in advance (Status, Role, Listing Platform Type) | No | The platform rejects a missing value when the record is created, and the record fails with the platform's message. Add the value, rerun |
+| Check target picklist values in advance (Status, Role, Listing Platform) | No | The platform rejects a missing value when the record is created, and the record fails with the platform's message. Add the value, rerun |
 | Delivery | This guide plus the Apex source, no package | You own the code and can change it |

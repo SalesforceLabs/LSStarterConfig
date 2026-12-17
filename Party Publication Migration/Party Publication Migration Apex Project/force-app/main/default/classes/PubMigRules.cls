@@ -22,19 +22,26 @@ public inherited sharing class PubMigRules {
     private static final Pattern DOI_BODY = Pattern.compile('^10\\.\\d{4,9}(\\.\\d+)*/\\S+$');
 
     /**
-     * The Publication field that receives PartyPublication.ListingPlatformType: the standard field if the org has it,
-     * else the customer-created ListingPlatformType__c, else null (PubMigGuard then stops the run with a clear message).
-     * Looked up dynamically so this class compiles in both kinds of org.
+     * Possible names of the Publication field that receives PartyPublication.ListingPlatformType, in lookup order:
+     * the standard field ListingPlatform, its earlier name ListingPlatformType (still used in some orgs),
+     * then a customer-created ListingPlatformType__c.
+     */
+    private static final List<String> LISTING_FIELD_NAMES = new List<String>{
+        'ListingPlatform', 'ListingPlatformType', 'ListingPlatformType__c'
+    };
+
+    /**
+     * The first LISTING_FIELD_NAMES entry this org has, or null (PubMigGuard then stops the run with a clear message).
+     * Looked up dynamically so this class compiles in every kind of org.
      */
     public static final String LISTING_FIELD = findListingField();
 
     private static String findListingField() {
         Map<String, Schema.SObjectField> fields = Schema.SObjectType.Publication.fields.getMap();
-        if (fields.containsKey('listingplatformtype')) {
-            return 'ListingPlatformType';
-        }
-        if (fields.containsKey('listingplatformtype__c')) {
-            return 'ListingPlatformType__c';
+        for (String name : LISTING_FIELD_NAMES) {
+            if (fields.containsKey(name.toLowerCase())) {
+                return name;
+            }
         }
         return null;
     }
@@ -54,7 +61,7 @@ public inherited sharing class PubMigRules {
     }
 
     // Listing platforms can hold several values, so they are compared as sets
-    private static final Set<String> MULTI_VALUE_FIELDS = new Set<String>{ 'ListingPlatformType', 'ListingPlatformType__c' };
+    private static final Set<String> MULTI_VALUE_FIELDS = new Set<String>(LISTING_FIELD_NAMES);
 
     public class RoutedIdentifier {
         public final String field;

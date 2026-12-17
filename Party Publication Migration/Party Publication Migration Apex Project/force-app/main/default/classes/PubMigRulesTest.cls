@@ -105,8 +105,11 @@ private class PubMigRulesTest {
         Assert.isTrue(PubMigRules.sameValue('Title', null, ''));
         Assert.isFalse(PubMigRules.sameValue('Title', null, 'a'));
         Assert.isFalse(PubMigRules.sameValue('Title', 'Abc', 'abc')); // case-sensitive
+        Assert.isTrue(PubMigRules.sameValue('ListingPlatform', 'B;A', 'A;B'));
+        Assert.isFalse(PubMigRules.sameValue('ListingPlatform', 'A', 'A;B'));
         Assert.isTrue(PubMigRules.sameValue('ListingPlatformType', 'B;A', 'A;B'));
         Assert.isFalse(PubMigRules.sameValue('ListingPlatformType', 'A', 'A;B'));
+        Assert.isTrue(PubMigRules.sameValue('ListingPlatformType__c', 'B;A', 'A;B'));
         Assert.isTrue(PubMigRules.sameValue('ImpactFactor', 1.5, 1.50));
         Assert.isTrue(PubMigRules.sameValue('ImpactFactor', Double.valueOf('2.5'), Decimal.valueOf('2.5')));
         Assert.isTrue(PubMigRules.sameValue('CitationCount', 3, Decimal.valueOf(3)));
