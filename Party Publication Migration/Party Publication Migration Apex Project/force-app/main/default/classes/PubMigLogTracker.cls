@@ -19,7 +19,7 @@
  * State rules are the same as PartyPublicationFieldTracker: no log row or Failed => eligible; Migrated and
  * Excluded are skipped. A customer excludes a record by upserting a log row with Status__c = Excluded.
  */
-public without sharing class PubMigLogTracker implements PubMigTracker, PubMigStatusReader {
+public without sharing class PubMigLogTracker implements PubMigTracker, PubMigStatusReader, PubMigLinkReader {
 
     public static final String OBJECT_NAME = 'PublicationMigrationLog__c';
     public static final String F_SOURCE = 'SourceId__c';
@@ -37,6 +37,9 @@ public without sharing class PubMigLogTracker implements PubMigTracker, PubMigSt
     /** Test-only: number of log rows this tracker has sent to upsert. */
     @TestVisible
     private static Integer rowsWritten = 0;
+
+    /** Set by existingPublicationByGroupKey(), read by linkedGroupKeys(). */
+    private Set<String> lastLinkedKeys = new Set<String>();
 
     private static Schema.SObjectType cachedType;
 
@@ -179,19 +182,29 @@ public without sharing class PubMigLogTracker implements PubMigTracker, PubMigSt
 
     public Map<String, Id> existingPublicationByGroupKey(Set<String> groupKeys) {
         Map<String, Id> result = new Map<String, Id>();
+        lastLinkedKeys = new Set<String>();
         if (groupKeys == null || groupKeys.isEmpty()) {
             return result;
         }
         for (SObject log : Database.query(
-            'SELECT ' + F_KEY + ', ' + F_PUBLICATION + ' FROM ' + OBJECT_NAME +
+            'SELECT ' + F_KEY + ', ' + F_PUBLICATION + ', ' + F_MESSAGE + ' FROM ' + OBJECT_NAME +
             ' WHERE ' + F_KEY + ' IN :groupKeys AND ' + F_PUBLICATION + ' != null ORDER BY CreatedDate, Id'
         )) {
             String key = (String) log.get(F_KEY);
+            Id pubId = (Id) log.get(F_PUBLICATION);
             if (!result.containsKey(key)) {
-                result.put(key, (Id) log.get(F_PUBLICATION));
+                result.put(key, pubId); // oldest row wins
+            }
+            if (pubId == result.get(key) && PubMigEngine.recordsLink((String) log.get(F_MESSAGE))) {
+                lastLinkedKeys.add(key);
             }
         }
         return result;
+    }
+
+    /** PubMigLinkReader: keys from the last existingPublicationByGroupKey() whose Publication earlier rows were linked to. */
+    public Set<String> linkedGroupKeys() {
+        return lastLinkedKeys.clone();
     }
 
     /** For the pre-flight report: rows that are already Migrated or Excluded. */

@@ -116,6 +116,45 @@ private class PubMigPreflightBatchTest {
         Assert.isTrue(b.toCsv().contains('"\'=cmd"'), b.toCsv());
     }
 
+    // W-25044192: the email can be dropped after sendEmail succeeds, so the CSV is always saved as a File too
+    @IsTest
+    static void savesCsvAsFileForRunningUser() {
+        PubMigPreflightBatch b = runInline();
+
+        List<ContentVersion> files = [SELECT Id, Title, VersionData, OwnerId FROM ContentVersion
+                                      WHERE PathOnClient = :PubMigPreflightBatch.CSV_FILE_NAME];
+        Assert.areEqual(1, files.size(), 'one File per report');
+        Assert.areEqual(b.toCsv(), files[0].VersionData.toString());
+        Assert.areEqual(UserInfo.getUserId(), files[0].OwnerId);
+        Assert.isTrue(files[0].Title.startsWith('Publication migration pre-flight '), files[0].Title);
+        Assert.areEqual(files[0].Id, b.file.contentVersionId);
+        Assert.isTrue(b.summary.contains(String.valueOf(files[0].Id)), 'the email says where the File is: ' + b.summary);
+        Assert.areEqual(0, [SELECT COUNT() FROM Publication], 'still read-only on Publications');
+    }
+
+    @IsTest
+    static void fileProblemDoesNotStopTheReport() {
+        PubMigReportFile.failForTest = true;
+        PubMigPreflightBatch b = runInline();
+
+        Assert.areEqual(0, [SELECT COUNT() FROM ContentVersion WHERE PathOnClient = :PubMigPreflightBatch.CSV_FILE_NAME]);
+        Assert.isNull(b.file.contentVersionId);
+        Assert.isTrue(b.summary.contains('could not be saved as a File'), b.summary);
+        Assert.areEqual(2, b.findingsTotal, 'the report itself is unaffected');
+    }
+
+    private static PubMigPreflightBatch runInline() {
+        PubMigPreflightBatch b = new PubMigPreflightBatch();
+        Database.QueryLocatorIterator it = b.start(null).iterator();
+        List<PartyPublication> scope = new List<PartyPublication>();
+        while (it.hasNext()) {
+            scope.add((PartyPublication) it.next());
+        }
+        b.execute(null, scope);
+        b.finish(null);
+        return b;
+    }
+
     private static PartyPublication withStatus(PartyPublication r, String status) {
         r.put(PartyPublicationFieldTracker.F_STATUS, status);
         return r;
