@@ -306,10 +306,9 @@ sf project deploy start --source-dir force-app --target-org target-org --test-le
   --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest \
   --tests PubMigExistingMatchTest --tests PubMigDuplicateReportTest
 
-# Production: validate first (deploys nothing), then quick-deploy the validated job
-sf project deploy validate --source-dir force-app --target-org target-org --test-level RunSpecifiedTests \
-  --tests PartyPublicationMigrationBatchTest --tests PubMigRulesTest --tests PubMigPreflightBatchTest \
-  --tests PubMigExistingMatchTest --tests PubMigDuplicateReportTest
+# Production: validate first (deploys nothing), then quick-deploy the validated job.
+# Use RunLocalTests here, not RunSpecifiedTests (see the note below).
+sf project deploy validate --source-dir force-app --target-org target-org --test-level RunLocalTests
 sf project deploy quick --job-id <id from validate> --target-org target-org
 ```
 
@@ -323,6 +322,8 @@ cd ../../../..
 # Sandbox (no tests are required to deploy to a sandbox)
 sf project deploy start --source-dir force-app --target-org target-org --test-level NoTestRun
 ```
+
+> **Production needs `RunLocalTests` (Path A and Path B).** With `RunSpecifiedTests`, Salesforce requires 75% coverage of *every* class in the deployment. No test covers `PubMigLogTracker` (the Path B tracker is deployed in every org, see 3a), so a production validation with `RunSpecifiedTests` fails with "PubMigLogTracker - Test coverage of selected Apex Class is 0%". `RunLocalTests` runs all tests in your org and needs 75% coverage org-wide instead, which the migration tests provide on Path A. Sandboxes don't check coverage, so the sandbox command above can stay as it is.
 
 > **Path B in production: no tests cover the log tracker yet.** Salesforce requires 75% Apex coverage to deploy to production. With the Path A tests removed, only `PubMigRulesTest` and `PubMigDuplicateReportTest` remain: they cover the rules and the duplicate report, not the migration itself. Options: (1) accept that the org-wide coverage from your other tests carries the deployment (`--test-level RunLocalTests`), or (2) write tests for your path before the production deploy, using the Path A tests as a pattern. Run the whole migration in a sandbox first either way.
 
@@ -411,7 +412,7 @@ Before you paste the real code of `PubMigConfig` (row 13), make the 3-0 edits (`
 | Test failure `prerequisitesPassInThisOrg` with "Setup incomplete: …" | A Step 1 field is missing or wrong, or the deploying user lacks a Step 2 permission | Fix what the message names |
 | **Path B:** test failures in `PartyPublicationMigrationBatchTest` / `PubMigPreflightBatchTest` / `PubMigExistingMatchTest` | Those tests are Path A only | Delete the four Path A test files (3b) |
 | Test failures on `Status` / `Contributor Role` values | Party Publication defaults a picklist value that the target picklist doesn't have | Add the value to the target picklist (1c) |
-| Production: "code coverage below 75%" | Only the specified tests ran | Use `--test-level RunLocalTests` instead of `RunSpecifiedTests` |
+| Production: "code coverage below 75%", or "PubMigLogTracker - Test coverage of selected Apex Class is 0%" | `RunSpecifiedTests` requires 75% for every class, and no test covers the Path B tracker | Use `--test-level RunLocalTests` instead of `RunSpecifiedTests` (3b) |
 
 ---
 
