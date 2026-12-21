@@ -3,17 +3,25 @@
  *
  *   SOQL  1  tracker.eligible                     current state of still-eligible rows
  *   SOQL  2  source rows                          standard fields only
- *   SOQL  3  tracker.existingPublicationByGroupKey Publications created by earlier runs/chunks
+ *   SOQL  3  tracker.existingPublicationByGroupKey Publications earlier runs/chunks created or linked to; a
+ *                                                 tracker that is a PubMigLinkReader also says which were
+ *                                                 linked, so later rows of those papers keep the linked rules
+ *   SOQL 3b  PubMigExistingMatch.find             other Publications with the same DOI / External Identifier;
+ *                                                 only when a matching switch is on (PubMigConfig)
  *   SOQL  4  inactive owners                      only when the chunk creates Publications
- *   SOQL  5  existing Publications                for PAPER_FIELD_CONFLICT
- *   SOQL  6  existing Contributors                reuse (PublicationId, ContributorId, Role)
+ *   SOQL  5  existing Publications                for PAPER_FIELD_CONFLICT and filling in blank fields
+ *   SOQL  6  existing Contributors                reuse (PublicationId, ContributorId, Role); on a linked
+ *                                                 Publication, (PublicationId, ContributorId) in any role
  *   DML   1  insert Publications                  allOrNone=false
+ *   DML  2b  update linked Publications           blank fields only, allOrNone=false
  *   DML   2  insert Contributors                  allOrNone=false
  *   DML   3  tracker.record                       migration fields only
  *   DML 4-5  compensation deletes                 only records created in THIS transaction
  *
- * No SOQL or DML inside loops. Never deletes or edits customer data; never updates an existing
- * Publication or Contributor (I6).
+ * No SOQL or DML inside loops. Never deletes customer data. On an existing Publication, only fills in
+ * blank fields and never overwrites a non-blank value; never updates an existing Contributor (I6).
+ * Filled-in fields are kept if the row's status write fails; compensation deletes only records
+ * created in this transaction.
  */
 public without sharing class PubMigEngine {
 
@@ -22,9 +30,12 @@ public without sharing class PubMigEngine {
     public static final String PUBLICATION_CREATE_FAILED = 'PUBLICATION_CREATE_FAILED';
     public static final String CONTRIBUTOR_CREATE_FAILED = 'CONTRIBUTOR_CREATE_FAILED';
     public static final String CUSTOM_FIELD_WRITE_FAILED = 'CUSTOM_FIELD_WRITE_FAILED';
+    public static final String AMBIGUOUS_EXISTING_PUBLICATION = 'AMBIGUOUS_EXISTING_PUBLICATION';
     // Warning codes
     public static final String PAPER_FIELD_CONFLICT = 'PAPER_FIELD_CONFLICT';
     public static final String OWNER_INACTIVE_REASSIGNED = 'OWNER_INACTIVE_REASSIGNED';
+    public static final String LINKED_TO_EXISTING_PUBLICATION = 'LINKED_TO_EXISTING_PUBLICATION';
+    public static final String PUBLICATION_FIELDS_FILLED = 'PUBLICATION_FIELDS_FILLED';
 
     @TestVisible
     private static final String MSG_MISSING_DATE =
@@ -41,6 +52,22 @@ public without sharing class PubMigEngine {
         public Integer contributorsReused = 0;
         public Integer publicationsCompensated = 0;
         public Integer contributorsCompensated = 0;
+        /** Publications the migration didn't create that this chunk linked papers to (D2) */
+        public Integer publicationsLinkedExisting = 0;
+        /** Blank fields filled in on a linked Publication whose source record doesn't show it as Migrated (D10a) */
+        public List<String> fillsNotRecorded = new List<String>();
+    }
+
+    /** Blank fields filled in on a linked Publication from one source row (D4, D10b). */
+    private class Fill {
+        final Id publicationId;
+        final Id sourceId;
+        final List<String> fields;
+        Fill(Id publicationId, Id sourceId, List<String> fields) {
+            this.publicationId = publicationId;
+            this.sourceId = sourceId;
+            this.fields = fields;
+        }
     }
 
     private final PubMigTracker tracker;
@@ -104,6 +131,17 @@ public without sharing class PubMigEngine {
         }
         Map<String, Id> existingPubByKey = valid.isEmpty() ? new Map<String, Id>() : tracker.existingPublicationByGroupKey(keys);
 
+        // ------------------------------------------------ [3b] Publications the migration didn't create, same identifier (D1-D3)
+        // linkedKeys: papers on a Publication the migration didn't create, linked now or by an earlier chunk/run
+        Set<String> linkedKeys = new Set<String>();
+        Set<String> newlyLinkedKeys = new Set<String>();
+        if (!valid.isEmpty() && PubMigConfig.matchesExisting()) {
+            linkedKeys = linkedEarlier(existingPubByKey);
+            newlyLinkedKeys = linkExisting(valid, outcomeById, existingPubByKey);
+            linkedKeys.addAll(newlyLinkedKeys);
+            valid = withoutFailed(valid, outcomeById); // AMBIGUOUS_EXISTING_PUBLICATION groups create nothing
+        }
+
         Map<String, List<PartyPublication>> rowsByKey = new Map<String, List<PartyPublication>>();
         Map<String, Id> creatorByKey = new Map<String, Id>();
         List<String> newKeys = new List<String>();
@@ -126,7 +164,7 @@ public without sharing class PubMigEngine {
         // ------------------------------------------------ DML 1: new Publications
         Map<String, Id> newPubIdByKey = insertPublications(newKeys, creatorByKey, rowsByKey, candidateBySource, outcomeById, creatorUserOwners, res);
 
-        // ------------------------------------------------ PAPER_FIELD_CONFLICT for non-creator rows
+        // ------------------------------------------------ SOQL 5: existing Publications
         Set<Id> existingPubIds = new Set<Id>(existingPubByKey.values());
         Map<Id, SObject> existingPubs = new Map<Id, SObject>();
         if (!existingPubIds.isEmpty()) {
@@ -134,6 +172,11 @@ public without sharing class PubMigEngine {
                 'SELECT Id, ' + String.join(PubMigRules.PAPER_FIELDS, ', ') + ' FROM Publication WHERE Id IN :existingPubIds'
             ));
         }
+
+        // ------------------------------------------------ DML 2b: fill in blank fields of linked Publications (D4, D10b)
+        List<Fill> fills = fillBlankFields(linkedKeys, rowsByKey, candidateBySource, existingPubByKey, existingPubs, outcomeById);
+
+        // ------------------------------------------------ PAPER_FIELD_CONFLICT for non-creator rows
         Map<Id, Id> pubIdBySource = new Map<Id, Id>();
         for (PartyPublication row : valid) {
             PubMigOutcome o = outcomeById.get(row.Id);
@@ -142,6 +185,16 @@ public without sharing class PubMigEngine {
             }
             Id pubId = existingPubByKey.containsKey(o.groupKey) ? existingPubByKey.get(o.groupKey) : newPubIdByKey.get(o.groupKey);
             pubIdBySource.put(row.Id, pubId);
+            if (linkedKeys.contains(o.groupKey)) {
+                // compared with the Publication after the fill-in; a blank on either side isn't a conflict (D4)
+                List<String> diffs = PubMigRules.differingNonBlankFields(candidateBySource.get(row.Id), existingPubs.get(pubId));
+                if (!diffs.isEmpty()) {
+                    o.warn(PAPER_FIELD_CONFLICT,
+                        'This record\'s values for ' + String.join(diffs, ', ') + ' differ from Publication ' + pubId +
+                        ', which already existed. The Publication was not changed.');
+                }
+                continue;
+            }
             if (creatorByKey.get(o.groupKey) == row.Id) {
                 continue;
             }
@@ -159,10 +212,19 @@ public without sharing class PubMigEngine {
         }
 
         // ------------------------------------------------ [6] SOQL + DML 2: reuse or create Contributors
-        Set<Id> newContributorIds = upsertContributors(valid, pubIdBySource, existingPubIds, outcomeById, res);
+        Set<Id> linkedPubIds = new Set<Id>();
+        Set<Id> newlyLinkedPubIds = new Set<Id>();
+        for (String key : linkedKeys) {
+            linkedPubIds.add(existingPubByKey.get(key));
+            if (newlyLinkedKeys.contains(key)) {
+                newlyLinkedPubIds.add(existingPubByKey.get(key));
+            }
+        }
+        Set<Id> newContributorIds = upsertContributors(valid, pubIdBySource, existingPubIds, linkedPubIds, outcomeById, res);
 
         // ------------------------------------------------ DML 3: persist outcomes (migration fields only)
         res.notRecorded = tracker.record(res.outcomes);
+        countLinked(res, newlyLinkedPubIds, fills, outcomeById);
 
         // ------------------------------------------------ DML 4-5: compensation (§6.3, I9)
         compensate(res, new Set<Id>(newPubIdByKey.values()), newContributorIds);
@@ -238,21 +300,193 @@ public without sharing class PubMigEngine {
         return creators;
     }
 
+    // ==================================================================== Publications made outside the migration (D1-D4)
+
+    /**
+     * SOQL 3b. For each key the tracker didn't resolve, looks for Publications with the same DOI (or External
+     * Identifier, if that switch is on). One match: the key is added to existingPubByKey and returned as linked.
+     * Two or more: every row of the group fails with AMBIGUOUS_EXISTING_PUBLICATION.
+     */
+    private Set<String> linkExisting(List<PartyPublication> valid, Map<Id, PubMigOutcome> outcomeById, Map<String, Id> existingPubByKey) {
+        Boolean byDoi = PubMigConfig.matchByDoi();
+        Boolean byExternalId = PubMigConfig.matchByExternalId();
+        PubMigExistingMatch.Request req = new PubMigExistingMatch.Request();
+        for (PartyPublication row : valid) {
+            String key = outcomeById.get(row.Id).groupKey;
+            if (!existingPubByKey.containsKey(key)) {
+                PubMigExistingMatch.addIfEnabled(req, key, row.PublicationIdentifier, byDoi, byExternalId);
+            }
+        }
+        Set<String> linked = new Set<String>();
+        if (req.isEmpty()) {
+            return linked;
+        }
+        PubMigExistingMatch.Result found = PubMigExistingMatch.find(req);
+        for (PartyPublication row : valid) {
+            PubMigOutcome o = outcomeById.get(row.Id);
+            List<Id> matches = found.matches(o.groupKey);
+            if (matches.size() == 1) {
+                existingPubByKey.put(o.groupKey, matches[0]);
+                linked.add(o.groupKey);
+            } else if (matches.size() > 1) {
+                o.fail(AMBIGUOUS_EXISTING_PUBLICATION,
+                    matches.size() + ' Publications already have ' + identifierLabel(req, o.groupKey) + ': ' +
+                    String.join(matches, ', ') + '. The migration can\'t tell which one this paper is, so nothing was created. ' +
+                    'Merge them into one Publication (or remove the identifier from all but one), then rerun the migration.');
+            }
+        }
+        return linked;
+    }
+
+    /**
+     * Keys the tracker resolved to a Publication that earlier rows were linked to (PubMigLinkReader). Their rows
+     * follow the same rules as the first link: fill-in, lenient conflict check, Contributor reuse in any role.
+     * A tracker that isn't a PubMigLinkReader returns none.
+     */
+    private Set<String> linkedEarlier(Map<String, Id> existingPubByKey) {
+        Set<String> keys = new Set<String>();
+        if (tracker instanceof PubMigLinkReader) {
+            keys.addAll(((PubMigLinkReader) tracker).linkedGroupKeys());
+            keys.retainAll(existingPubByKey.keySet());
+        }
+        return keys;
+    }
+
+    /** True if a recorded message shows the row was linked to a Publication the migration didn't create (D2). */
+    public static Boolean recordsLink(String message) {
+        if (String.isBlank(message)) {
+            return false;
+        }
+        String marker = LINKED_TO_EXISTING_PUBLICATION + ':';
+        return message.startsWith(marker) || message.contains('\n' + marker);
+    }
+
+    private static String identifierLabel(PubMigExistingMatch.Request req, String key) {
+        if (req.doiByKey.containsKey(key)) {
+            return 'DOI ' + req.doiByKey.get(key);
+        }
+        return 'External Identifier ' + req.externalIdByKey.get(key);
+    }
+
+    private static List<PartyPublication> withoutFailed(List<PartyPublication> rows, Map<Id, PubMigOutcome> outcomeById) {
+        List<PartyPublication> kept = new List<PartyPublication>();
+        for (PartyPublication row : rows) {
+            if (!outcomeById.get(row.Id).isFailed()) {
+                kept.add(row);
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * DML 2b. Fills in the blank paper fields of each linked Publication from the group's first row in this chunk (D10b) and never
+     * changes a non-blank value (D4). Adds LINKED_TO_EXISTING_PUBLICATION to every row of the group and
+     * PUBLICATION_FIELDS_FILLED to the row the values came from. On success the in-memory copy in existingPubs is
+     * updated, so the conflict check compares later rows with the filled-in values. Fills stay even if a row's
+     * status can't be recorded later (D10): they only add data to a record the migration didn't create.
+     */
+    private List<Fill> fillBlankFields(
+        Set<String> linkedKeys, Map<String, List<PartyPublication>> rowsByKey, Map<Id, Publication> candidateBySource,
+        Map<String, Id> existingPubByKey, Map<Id, SObject> existingPubs, Map<Id, PubMigOutcome> outcomeById
+    ) {
+        List<Fill> planned = new List<Fill>();
+        List<Publication> toUpdate = new List<Publication>();
+        for (String key : linkedKeys) {
+            Id pubId = existingPubByKey.get(key);
+            Id sourceId = rowsByKey.get(key)[0].Id; // rows are in CreatedDate, Id order
+            Publication candidate = candidateBySource.get(sourceId);
+            List<String> fields = PubMigRules.fillableFields(candidate, existingPubs.get(pubId));
+            if (fields.isEmpty()) {
+                continue;
+            }
+            Publication upd = new Publication(Id = pubId);
+            for (String f : fields) {
+                upd.put(f, candidate.get(f));
+            }
+            planned.add(new Fill(pubId, sourceId, fields));
+            toUpdate.add(upd);
+        }
+
+        Map<Id, String> fillErrorByPub = new Map<Id, String>();
+        Map<Id, Fill> doneByPub = new Map<Id, Fill>();
+        if (!toUpdate.isEmpty()) {
+            List<Database.SaveResult> results = Database.update(toUpdate, false);
+            for (Integer i = 0; i < results.size(); i++) {
+                Fill f = planned[i];
+                if (results[i].isSuccess()) {
+                    SObject pub = existingPubs.get(f.publicationId);
+                    for (String field : f.fields) {
+                        pub.put(field, toUpdate[i].get(field));
+                    }
+                    doneByPub.put(f.publicationId, f);
+                } else {
+                    fillErrorByPub.put(f.publicationId, describeErrors(results[i].getErrors()));
+                }
+            }
+        }
+
+        // warnings in reading order: linked, then filled (then conflicts, added by the caller)
+        for (String key : linkedKeys) {
+            Id pubId = existingPubByKey.get(key);
+            String text = 'Linked to Publication ' + pubId + ', which already has this identifier. No new Publication was created.';
+            if (fillErrorByPub.containsKey(pubId)) {
+                text += ' Its blank fields couldn\'t be filled in: ' + fillErrorByPub.get(pubId) + '.';
+            }
+            for (PartyPublication row : rowsByKey.get(key)) {
+                outcomeById.get(row.Id).warn(LINKED_TO_EXISTING_PUBLICATION, text);
+            }
+            Fill f = doneByPub.get(pubId);
+            if (f != null) {
+                outcomeById.get(f.sourceId).warn(PUBLICATION_FIELDS_FILLED,
+                    'Filled in blank fields on Publication ' + pubId + ' from this record: ' + String.join(f.fields, ', ') + '.');
+            }
+        }
+        return doneByPub.values();
+    }
+
+    /**
+     * publicationsLinkedExisting (papers first linked in this chunk; like publicationsCreated, a paper linked by an
+     * earlier chunk or run isn't counted again) and fillsNotRecorded, once outcomes are recorded (D10a).
+     */
+    private static void countLinked(ChunkResult res, Set<Id> linkedPubIds, List<Fill> fills, Map<Id, PubMigOutcome> outcomeById) {
+        Set<Id> linkedAndRecorded = new Set<Id>();
+        for (PubMigOutcome o : res.outcomes) {
+            if (o.isMigrated() && linkedPubIds.contains(o.publicationId) && !res.notRecorded.containsKey(o.sourceId)) {
+                linkedAndRecorded.add(o.publicationId);
+            }
+        }
+        res.publicationsLinkedExisting = linkedAndRecorded.size();
+        for (Fill f : fills) {
+            PubMigOutcome o = outcomeById.get(f.sourceId);
+            if (!o.isMigrated() || res.notRecorded.containsKey(f.sourceId)) {
+                res.fillsNotRecorded.add('Publication ' + f.publicationId + ': ' + String.join(f.fields, ', ') +
+                    ' (from PartyPublication ' + f.sourceId + ')');
+            }
+        }
+    }
+
     // ==================================================================== Contributors
 
     private Set<Id> upsertContributors(
-        List<PartyPublication> valid, Map<Id, Id> pubIdBySource, Set<Id> existingPubIds,
+        List<PartyPublication> valid, Map<Id, Id> pubIdBySource, Set<Id> existingPubIds, Set<Id> linkedPubIds,
         Map<Id, PubMigOutcome> outcomeById, ChunkResult res
     ) {
         // I4: reuse an existing (PublicationId, ContributorId, ContributorRole)
+        // D5: on a linked Publication (made outside the migration), reuse the person's Contributor in any role
         Map<String, Id> existingByKey = new Map<String, Id>();
+        Map<String, Id> existingByPerson = new Map<String, Id>();
         if (!existingPubIds.isEmpty()) {
             for (PublicationContributor c : [
                 SELECT Id, PublicationId, ContributorId, ContributorRole
                 FROM PublicationContributor
                 WHERE PublicationId IN :existingPubIds
+                ORDER BY CreatedDate, Id
             ]) {
                 existingByKey.put(contributorKey(c.PublicationId, c.ContributorId, c.ContributorRole), c.Id);
+                String personKey = String.valueOf(c.PublicationId) + '|' + String.valueOf(c.ContributorId);
+                if (linkedPubIds.contains(c.PublicationId) && !existingByPerson.containsKey(personKey)) {
+                    existingByPerson.put(personKey, c.Id); // oldest first
+                }
             }
         }
 
@@ -269,6 +503,12 @@ public without sharing class PubMigEngine {
             String key = contributorKey(pubId, row.PartyId, row.PartyRoleType);
             if (existingByKey.containsKey(key)) {
                 o.migrate(existingByKey.get(key), pubId);
+                res.contributorsReused++;
+                continue;
+            }
+            String personKey = String.valueOf(pubId) + '|' + String.valueOf(row.PartyId);
+            if (existingByPerson.containsKey(personKey)) {
+                o.migrate(existingByPerson.get(personKey), pubId);
                 res.contributorsReused++;
                 continue;
             }

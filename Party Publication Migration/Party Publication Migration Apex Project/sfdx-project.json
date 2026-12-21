@@ -2,5 +2,5 @@
   "packageDirectories": [{ "path": "force-app", "default": true }],
   "name": "partypublication-migration",
   "namespace": "",
-  "sourceApiVersion": "68.0"
+  "sourceApiVersion": "69.0"
 }

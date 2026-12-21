@@ -32,7 +32,7 @@ final Boolean SET_PICKLISTS = true;
 //   Party Publication.PartyRoleType        -> Publication Contributor.ContributorRole
 //   Party Publication.PublicationCategory  -> Publication.PublicationCategory__c
 //   Party Publication.Status               -> Publication.Status
-//   Party Publication.ListingPlatformType  -> Publication.ListingPlatformType
+//   Party Publication.ListingPlatformType  -> Publication.ListingPlatform (ListingPlatformType in some orgs)
 final List<String> ROLES      = new List<String>{ 'First Author', 'Co-Author', 'Senior Author', 'Corresponding Author' };
 final List<String> CATEGORIES = new List<String>{ 'Journal Article', 'Conference Paper', 'Clinical Trial', 'Review' };
 final List<String> STATUSES   = new List<String>{ 'Published', 'In Press', 'Draft' };
@@ -57,7 +57,9 @@ if (SET_PICKLISTS) {
     checkPicklist('PublicationContributor', 'ContributorRole', ROLES);
     checkPicklist('Publication', 'PublicationCategory__c', CATEGORIES);
     checkPicklist('Publication', 'Status', STATUSES);
-    checkPicklist('Publication', 'ListingPlatformType', PLATFORMS);
+    Schema.SObjectType pubType = Schema.getGlobalDescribe().get('publication');
+    Boolean oldListingName = pubType != null && pubType.getDescribe().fields.getMap().containsKey('listingplatformtype');
+    checkPicklist('Publication', oldListingName ? 'ListingPlatformType' : 'ListingPlatform', PLATFORMS);
 }
 
 if ([SELECT COUNT() FROM PartyPublication WHERE Title LIKE :(PREFIX + '%')] > 0) {

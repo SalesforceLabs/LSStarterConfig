@@ -16,6 +16,11 @@ public inherited sharing class PubMigSummary {
     public Integer publicationsCompensated = 0;
     public Integer contributorsCompensated = 0;
     public Integer notRecordedTotal = 0;
+    /** Publications the migration didn't create that papers were linked to (W-25044192, D2) */
+    public Integer publicationsLinkedExisting = 0;
+    /** Blank fields filled in on linked Publications whose source record doesn't show it (D10a) */
+    public Integer fillsNotRecordedTotal = 0;
+    public List<String> fillsNotRecorded = new List<String>();
     public Map<String, Integer> failedByCode = new Map<String, Integer>();
     public Map<String, Integer> warningsByCode = new Map<String, Integer>();
     public List<String> notRecorded = new List<String>();
@@ -52,6 +57,13 @@ public inherited sharing class PubMigSummary {
         contributorsReused += r.contributorsReused;
         publicationsCompensated += r.publicationsCompensated;
         contributorsCompensated += r.contributorsCompensated;
+        publicationsLinkedExisting += r.publicationsLinkedExisting;
+        fillsNotRecordedTotal += r.fillsNotRecorded.size();
+        for (String f : r.fillsNotRecorded) {
+            if (fillsNotRecorded.size() < MAX_LISTED) {
+                fillsNotRecorded.add(f);
+            }
+        }
         for (PubMigOutcome o : r.outcomes) {
             if (r.notRecorded.containsKey(o.sourceId)) {
                 notRecordedTotal++;
@@ -105,6 +117,7 @@ public inherited sharing class PubMigSummary {
             l.add('  Warning ' + code + ': ' + warningsByCode.get(code));
         }
         l.add('Publications created:       ' + publicationsCreated + ' (removed again by compensation: ' + publicationsCompensated + ')');
+        l.add('Papers linked to existing Publications: ' + publicationsLinkedExisting);
         l.add('Contributors created:       ' + contributorsCreated + ' (reused: ' + contributorsReused + ', removed by compensation: ' + contributorsCompensated + ')');
         if (hasChunkProblems()) {
             l.add('');
@@ -132,6 +145,14 @@ public inherited sharing class PubMigSummary {
             l.add('Records whose migration status could NOT be saved (' + notRecordedTotal + '). Anything created for them was removed,');
             l.add('and they will be retried on the next run. Usually a validation rule, trigger or flow on PartyPublication blocked the update:');
             for (String s : notRecorded) {
+                l.add('  - ' + s);
+            }
+        }
+        if (fillsNotRecordedTotal > 0) {
+            l.add('');
+            l.add('Blank fields were filled in on these existing Publications, but the record they came from does not show');
+            l.add('it (its status could not be saved, or it failed later). The values were kept (' + fillsNotRecordedTotal + '):');
+            for (String s : fillsNotRecorded) {
                 l.add('  - ' + s);
             }
         }
